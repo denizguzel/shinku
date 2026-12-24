@@ -1,0 +1,75 @@
+/// Nothing in the window may end below its lower edge, whatever is picked and however small it is.
+namespace shinku
+
+/// A disk with a folder of every kind, one of them with long advice.
+priv fn full_app(mode: DeleteMode) -> App {
+    let d = Disk.new("/", 400 * 86400)
+    let top = Batch.new()
+    let names = ["journal", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"]
+    top.add_child(1, std.bytes.of_str("var").view_of(), true, 0, 0)
+    top.folders.push(ListedFolder { id: 0, changed: 0, markers: 0, children: Span { end: 1 } })
+    d.merge(move top)
+    let inner = Batch.new()
+    inner.add_child(2, std.bytes.of_str("log").view_of(), true, 0, 0)
+    inner.folders.push(ListedFolder { id: 1, changed: 0, markers: 0, children: Span { end: 1 } })
+    d.merge(move inner)
+    let log = Batch.new()
+    for i in 0..names.len { log.add_child(3 + i.to_u32(), std.bytes.of_str(names[i]).view_of(), true, 100_000_000, 0) }
+    log.folders.push(ListedFolder { id: 2, changed: 0, markers: 0, children: Span { end: names.len.to_u32() } })
+    d.merge(move log)
+    // The rule whose advice needs two lines.
+    let journal: u32 = NO_RULE
+    for i in 0..d.rules.all.len() { if d.rules.all[i].note.contains("journalctl") { journal = i.to_u32() } }
+    assert journal != NO_RULE
+    for i in 0..names.len { d.add_item(Item { node: 3 + i.to_u32(), kind: KINDS[i], rule: if i == 0 { journal } else { NO_RULE }, identity: FolderId { device: 9, ino: 100 + i } }) }
+    let a = App.new("/", move d)
+    a.removal.mode = mode
+    a.scan_merged(false)
+    move a
+}
+
+/// How far the part of the panel with this name ends below the panel's padding.
+priv fn overhang(a: App, part: str) -> f32 {
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let wanted = ui.key("root").child("panel").child(part)
+    for i in 0..scene.slab.shown.presented.len() {
+        if scene.slab.shown.id[i] != wanted { continue }
+        let r = scene.slab.shown.presented[i]
+        assert r.h > 60.0
+        return r.y + r.h - (a.window.h - 18.0)
+    }
+    1.0e6
+}
+
+priv const LONG_NOTE: str = "This folder has files that another program is using right now, so nothing was moved. Close that program and try again."
+
+test "the card ends inside the window, however long its texts are" {
+    for mode in [DeleteMode.Off, DeleteMode.Bin, DeleteMode.Forever] {
+        for h in [640.0f32, 694.0, 700.0, 760.0, 800.0, 930.0, 1000.0, 1200.0] {
+            for note in ["", LONG_NOTE] {
+                let a = full_app(mode)
+                a.resize(1280.0, h)
+                a.act(.Select(.Pick(3)))
+                assert a.picked() == Option.Some(3u32)
+                a.panel.note = note.clone()
+                assert overhang(a, "card") <= 0.5
+            }
+        }
+    }
+}
+
+test "the list ends inside the window, also under a long note" {
+    for h in [640.0f32, 694.0, 720.0, 800.0, 1000.0] {
+        for note in ["", LONG_NOTE] {
+            let a = full_app(.Bin)
+            a.resize(1280.0, h)
+            a.panel.note = note.clone()
+            assert overhang(a, "list") <= 0.5
+            a.act(.List(.Category(KINDS[2])))
+            a.panel.note = note.clone()
+            assert overhang(a, "list") <= 0.5
+        }
+    }
+}

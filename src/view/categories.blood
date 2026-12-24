@@ -2,33 +2,11 @@
 namespace shinku
 
 priv const SHARE_H: f32 = 29.0
-/// Row height and the gap below it.
-priv const SHARE_PITCH: f32 = 33.0
 
 priv fn category_section(a: App, mut v: ui.View<Msg>, w: f32) {
     let apps = a.list.filters.app_kind()
     category_head(a, mut v, w, apps)
-    if apps.is_some() {
-        v.scroll("apps", ui.Box { w: .Fixed(w), h: .Fill }) { mut v => app_rows(a, mut v, w) }
-        gap(mut v, "appsGap", 8.0)
-        return
-    }
-    let count = listed_kinds(a).len()
-    let fit_rows = room_for_rows(a)
-    if count <= fit_rows {
-        category_rows(a, mut v, w)
-        return
-    }
-    v.scroll("categories", ui.Box { w: .Fixed(w), h: .Fixed(fit_rows.to_f32() * SHARE_PITCH - 4.0) }) { mut v => category_rows(a, mut v, w) }
-    gap(mut v, "moreGap", 6.0)
-    say(mut v, "more", "$count categories · scroll for more", 11.5, ui.FACE_REGULAR, 0.64)
-}
-
-/// How many rows fit between the filters above and what sits at the bottom.
-priv fn room_for_rows(a: App) -> u64 {
-    let above: f32 = if a.three_d.is_open() { 465.0 } else { 431.0 }
-    let below: f32 = if a.picked().is_some() { 210.0 } else { 38.0 + 36.0 * a.page_size().to_f32() }
-    std.num.max(1.0, (a.window.h - above - below) / SHARE_PITCH).to_u64()
+    if apps.is_some() { app_rows(a, mut v, w) } else { category_rows(a, mut v, w) }
 }
 
 priv fn category_head(a: App, mut v: ui.View<Msg>, w: f32, apps: Option<Kind>) {
@@ -41,7 +19,7 @@ priv fn category_head(a: App, mut v: ui.View<Msg>, w: f32, apps: Option<Kind>) {
         } else {
             let picked: u64 = 0
             for k in KINDS { if a.list.filters.selected(k) { picked += 1 } }
-            say(mut v, "hint", if picked == 0 { "Pick any number" } else { "$picked selected" }, 11.5, ui.FACE_MEDIUM, 0.6)
+            say(mut v, "hint", if picked == 0 { "Pick any of ${listed_kinds(a).len()}" } else { "$picked selected" }, 11.5, ui.FACE_MEDIUM, 0.6)
         }
     }
 }

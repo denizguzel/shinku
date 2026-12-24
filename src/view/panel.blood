@@ -38,9 +38,12 @@ priv fn browse_panel(a: App, mut v: ui.View<Msg>, w: f32) {
     gap(mut v, "sourceGap", 10.0)
     size_filter(a, mut v, w)
     age_filter(a, mut v, w)
-    if worktrees { worktree_info(a, mut v, w) } else { category_section(a, mut v, w) }
-    // The list of apps fills the panel by itself. Otherwise what follows sits at the bottom.
-    if a.list.filters.app_kind().is_none() { v.space() }
+    // What follows sits at the bottom and is as high as its texts need. This takes the rest, and
+    // scrolls when that is too little.
+    v.scroll("choices", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        if worktrees { worktree_info(a, mut v, w) } else { category_section(a, mut v, w) }
+    }
+    gap(mut v, "choicesGap", 8.0)
     if a.picked().is_some() { card(a, mut v, w) }
     else if a.three_d.is_open() && !a.panel.folders_in_3d && !worktrees { largest_files_list(a, mut v, w) }
     else {
