@@ -1,0 +1,101 @@
+/// Linked worktrees: listed apart from the caches, checked with Git, never removed by Shinku.
+namespace shinku
+
+/// Git in `dir` with a fixed author, so that the test does not depend on the user's settings.
+priv fn git_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["-C", dir.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for a in args { all.push(a.clone()) }
+    run_tool("git", all)
+}
+
+test "a worktree and its cache are listed apart and checking changes nothing" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-trees")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        let repo = "$root/repo"
+        let side = "$root/spare copy"
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_in(repo, ["init", "-q"]) == ""
+        assert git_in(repo, ["commit", "-q", "--allow-empty", "-m", "start"]) == ""
+        assert git_in(repo, ["worktree", "add", "-q", "-b", "topic", side.clone()]) == ""
+
+        let first = review_tree(side, false)
+        assert first.branch == "topic" && first.local == "Clean" && first.pr == "Pull request not looked up"
+        assert first.remote == "In no remote branch · as of the last fetch" && first.verdict == "Keep: not everything was checked"
+        // The main checkout is not a linked worktree, so nothing is said about it.
+        assert review_tree(repo, false).branch == "Unknown branch"
+
+        assert git_in(repo, ["worktree", "lock", side.clone()]) == ""
+        assert review_tree(side, false).verdict == "Keep: the worktree is locked"
+        assert git_in(repo, ["worktree", "unlock", side.clone()]) == ""
+
+        assert git_in(repo, ["remote", "add", "origin", repo.clone()]) == ""
+        assert git_in(side, ["update-ref", "refs/remotes/origin/topic", "HEAD"]) == ""
+        assert git_in(side, ["branch", "-q", "--set-upstream-to", "origin/topic"]) == ""
+        assert review_tree(side, false).remote == "Pushed · as of the last fetch"
+        assert git_in(side, ["commit", "-q", "--allow-empty", "-m", "more"]) == ""
+        let ahead = review_tree(side, false)
+        assert ahead.remote == "1 not pushed · as of the last fetch" && ahead.verdict == "Keep: commits are not pushed"
+
+        std.sys.write_text("$side/.gitignore", "ignored.log\n")?
+        assert git_in(side, ["add", ".gitignore"]) == ""
+        assert git_in(side, ["commit", "-q", "-m", "ignore"]) == ""
+        std.sys.write_text("$side/ignored.log", "x")?
+        let ignored = review_tree(side, false)
+        assert ignored.local == "Has files that Git ignores" && ignored.verdict == "Keep: look at its local files"
+
+        std.sys.write_text("$side/package.json", "{}")?
+        put("$side/node_modules/main.js")?
+        let changed = review_tree(side, false)
+        assert changed.local == "Has changes or new files" && changed.verdict == "Keep: look at its local files"
+
+        let a = App.new(root.clone(), read_disk(root))
+        a.removal.mode = .Bin
+        a.resize(900.0, 640.0)
+        a.act(.List(.Reset))
+        assert a.disk.worktrees.len() == 1 && a.list.results.len() == 1
+        let cache = a.reclaimable()
+        a.act(.List(.Worktrees(true)))
+        let tree = a.disk.items[a.list.results[0].to_u64()].node
+        assert a.list.results.len() == 1 && a.reclaimable() > cache && a.reclaimable() == a.disk.bytes(tree)
+        a.act(.Select(.Pick(tree)))
+        a.act(.Removal(.Remove))
+        a.act(.Removal(.Remove))
+        assert !confirmation_pending(a) && a.outbox.jobs.is_empty()
+        a.act(.Select(.Toggle(tree)))
+        assert a.selected().is_empty()
+        a.act(.List(.CheckWorktree(false)))
+        assert !a.idle() && a.outbox.jobs.len() == 1 && a.outbox.jobs[0] is .Check { online: false, .. }
+        a.take(.Checked { node: tree, review: review_tree(side, false) })
+        assert a.idle()
+        a.act(.List(.Worktrees(false)))
+        assert a.reclaimable() == cache && a.picked().is_none()
+
+        assert git_in(side, ["checkout", "-q", "--detach"]) == ""
+        let detached = review_tree(side, false)
+        assert detached.branch == "Detached HEAD" && detached.verdict == "Keep: it is on no branch"
+        std.sys.write_text("$repo/.git/worktrees/spare-copy/MERGE_HEAD", "x")?
+        assert review_tree(side, false).verdict == "Keep: a Git operation is unfinished"
+    }
+}
+
+test "only GitHub is asked, and only the exact commit counts" {
+    for url in ["git@github.com:team/tool.git", "https://github.com/team/tool", "ssh://git@github.com/team/tool.git"] {
+        assert github_slug(url) == Option.Some("team/tool")
+    }
+    for url in [
+        "https://github.com/../tool", "https://github.com/team/..", "https://github.com/team", "https://github.com/team/tool/extra"
+        "https://github.com//tool", "https://github.com/team/to ol", "https://github.com/team/tool?x=1", "https://other.invalid/team/tool"
+        "http://github.com/team/tool", "git@github.com.other.invalid:team/tool", "/local/team/tool"
+    ] {
+        assert github_slug(url).is_none()
+    }
+    assert pr_status("", "aaa") == "No pull request has this commit"
+    assert pr_status("bbb\tmerged\t4", "aaa") == "Only inside a pull request"
+    assert pr_status("aaa\tmerged\t4", "aaa") == "Merged PR #4"
+    assert pr_status("aaa\tclosed\t3", "aaa") == "Closed PR #3"
+    assert pr_status("aaa\tclosed\t3\naaa\tmerged\t4\naaa\topen\t9", "aaa") == "Open PR #9"
+    assert pr_status("aaa\tclosed\t3\naaa\tmerged\t4", "aaa") == "Merged PR #4"
+    assert pr_status("bbb\topen\t9", "aaa") == "Only inside a pull request"
+}

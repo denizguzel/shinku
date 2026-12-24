@@ -1,0 +1,32 @@
+/// The one way in for every message.
+namespace shinku
+
+pub fn App.act(mut a: App, msg: Msg) {
+    // While several folders are removed, nothing is listened to.
+    if a.activity is .RemovingSelection(_) { return }
+    if !msg.keeps_confirmation() { a.removal.cancel_confirmation() }
+    // What covers the panel, then a selection, can each swallow the message.
+    if a.cover_swallows(msg) { return }
+    if a.selection_swallows(msg) { return }
+    match msg {
+        .Map(m) => a.on_map(m)
+        .Select(m) => a.on_select(m)
+        .List(m) => a.on_list(m)
+        .Removal(m) => a.on_removal(m)
+        .ThreeD(m) => a.on_three_d(m)
+        .Folder(m) => a.on_folder(m)
+        .Scan(m) => a.on_scan(m)
+        .Update(m) => a.on_update(m)
+        .Back => a.go_back()
+    }
+}
+
+/// The only messages that may come between the two requests of a removal: the requests themselves,
+/// and what changes nothing that the user looks at. Every other one takes the confirmation back.
+fn Msg.keeps_confirmation(msg: Msg) -> bool {
+    match msg {
+        .Removal(.Remove) | .Removal(.RemoveSelected) => true
+        .Map(.Hover { .. }) | .Map(.Leave) | .List(.TouchCategory { .. }) | .Update(.Press) => true
+        _ => false
+    }
+}

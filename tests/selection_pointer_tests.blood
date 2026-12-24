@@ -1,0 +1,59 @@
+/// The check boxes and the review bar, clicked in a window that is never shown.
+namespace shinku
+
+/// Clicks through the panel, point by point, until `wanted` holds. `reset` undoes what a wrong
+/// control did and says so; the window is then drawn anew, as controls that have just come back
+/// may still be on their way in. Returns whether the point was found.
+priv fn click_until(mut a: App, wanted: |App| -> bool, reset: |mut App| -> bool) -> bool {
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let left = a.window.w - PANEL_W
+    for row in 0..(a.window.h.to_u64() / 8) {
+        for col in 0..42u64 {
+            if reset(mut a) { scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h) }
+            let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+            let (x, y) = (left + col.to_f32() * 8.0, row.to_f32() * 8.0 + 4.0)
+            scene.input_with(mut a, .Down { x, y }, draw, test_action)
+            scene.input_with(mut a, .Up { x, y }, draw, test_action)
+            if wanted(a) { return true }
+        }
+    }
+    false
+}
+
+/// Puts the panel back to its list with these folders selected, when the last click led elsewhere.
+priv fn restore(mut a: App, nodes: Vec<u32>, review: bool) -> bool {
+    let same = same_nodes(a.selected(), nodes) && a.reviewing() == review && a.picked().is_none() && a.map.focus == 0
+    if same && a.panel.cover == .None && a.panel.cover != .Unreadable && !a.list.filters.active() && a.list.order == .Largest { return false }
+    a.panel.cover = .None
+    a.panel.cover = .None
+    a.choice = .Nothing
+    a.act(.Map(.Go(0)))
+    a.act(.List(.Reset))
+    if a.list.order == .Oldest { a.act(.List(.Sort)) }
+    a.act(.Select(.Clear))
+    for i in 0..nodes.len() { a.act(.Select(.Toggle(nodes[i]))) }
+    if review { a.act(.Select(.Review)) }
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    true
+}
+
+test "the check boxes and the review bar work by pointer" {
+    let a = tree_app(.Bin)
+
+    // A first box, then a second one.
+    assert click_until(mut a, |s: App| s.selected().len() == 1, |mut s: App| restore(mut s, [], false))
+    let first = a.selected()[0]
+    assert click_until(mut a, |s: App| s.selected().len() == 2, |mut s: App| restore(mut s, [first], false))
+    let second = a.selected()[1]
+    assert first != second && a.outbox.jobs.is_empty()
+
+    // "Review", then "Back", which keeps the selection.
+    assert click_until(mut a, |s: App| s.reviewing(), |mut s: App| restore(mut s, [first, second], false))
+    assert a.selected().len() == 2 && a.outbox.jobs.is_empty()
+    assert click_until(mut a, |s: App| !s.reviewing() && s.selected().len() == 2, |mut s: App| restore(mut s, [first, second], true))
+
+    // The button that starts the removal is only on the review.
+    assert click_until(mut a, |s: App| !s.outbox.jobs.is_empty(), |mut s: App| restore(mut s, [first, second], true))
+    assert a.outbox.jobs.len() == 2 && a.removals_left() == 2 && !a.idle()
+}

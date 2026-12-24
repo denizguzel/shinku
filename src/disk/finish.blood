@@ -1,0 +1,139 @@
+/// Settles a disk that will not grow any more: ages, what has to stay, and the order of the lists.
+namespace shinku
+
+pub fn Disk.finish(mut d: Disk) {
+    d.unplaced.batches = []
+    d.shared_counted = std.Set.new()
+    d.add_wsl_rest()
+    d.roll_up()
+    let split = d.split_caches()
+    d.drop_kept(split)
+    for i in 0..d.worktrees.len() { d.items.push(Item { node: d.worktrees[i], kind: .Tree }) }
+    d.date_items()
+    d.drop_unready()
+    d.sort()
+    // Merging also counted what is inside caches. Measuring keeps counts on items and above only.
+    for n in mut d.nodes { n.reclaimable = 0 }
+    d.measure(Filters {}, 0)
+}
+
+/// Adds to each WSL disk what its file takes beyond what was read in it.
+priv fn Disk.add_wsl_rest(mut d: Disk) {
+    for m in 0..d.mounts.len() {
+        let node = d.mounts[m].node
+        if node.to_u64() >= d.nodes.len() { continue }
+        let inside = d.bytes(node)
+        let rest = d.mounts[m].bytes.saturating_sub(inside)
+        if rest == 0 { continue }
+        let name = if inside == 0 { d.mounts[m].file.clone() } else { "Rest of ${d.mounts[m].file}" }
+        let at = d.names.len().to_u32()
+        d.names.push_bytes(std.bytes.of_str(name).view_of())
+        let id = d.nodes.len().to_u32()
+        d.nodes.push(Node { parent: node, next_sibling: d.nodes[node.to_u64()].first_child, name_at: at, name_len: name.len().to_u16(), role: .Plain })
+        d.nodes[node.to_u64()].first_child = id
+        d.add_bytes(id, rest)
+    }
+}
+
+/// Hands to each parent what its children say about it, the deepest folders first.
+priv fn Disk.roll_up(mut d: Disk) {
+    // Node numbers do not say which is the parent, so the order comes from the links.
+    let order: Vec<u32> = [0u32]
+    let done: u64 = 0
+    while done < order.len() {
+        let child = d.nodes[order[done].to_u64()].first_child
+        while child != NONE { order.push(child); child = d.nodes[child.to_u64()].next_sibling }
+        done += 1
+    }
+    let left = order.len()
+    while left > 1 {
+        left -= 1
+        let n = d.nodes[order[left].to_u64()]
+        // A cache must not make its project look recently used.
+        if n.role == .Reclaimable || n.role == .Unlisted { continue }
+        let p = n.parent.to_u64()
+        let role = d.nodes[p].role
+        if role.reclaimable() && (n.markers & GIT) != 0 { d.nodes[p].markers = d.nodes[p].markers | GIT }
+        d.nodes[p].changed = std.num.max(d.nodes[p].changed, n.changed)
+    }
+}
+
+/// Whether the checkouts in an item are downloads of its tool, like those of uv and Cargo.
+priv fn Item.owns_checkouts(it: Item) -> bool { it.rule != NO_RULE && it.kind == .Packages }
+
+/// A cache with Cargo work in it cannot always go as a whole. Then only the builds in it can.
+/// Returns the caches that are split.
+priv fn Disk.split_caches(mut d: Disk) -> std.Set<u32> {
+    let split: std.Set<u32> = std.Set.new()
+    // Outer folders come first, so a build inside a taken build is not counted twice.
+    for build in move std.mem.replace(mut d.cargo_builds, []) {
+        let at = d.parent(build.node)
+        while d.nodes[at.to_u64()].role == .Within { at = d.parent(at) }
+        if d.nodes[at.to_u64()].role != .Reclaimable { continue }
+        let .Some(ix) = d.item_of.lookup(at) else { continue }
+        let cache = d.items[ix.to_u64()]
+        let markers = d.nodes[at.to_u64()].markers
+        let p = d.parent(at)
+        let grand = if p == 0 { "" } else { d.name(d.parent(p)) }
+        let checkouts = (markers & GIT) != 0 && !cache.owns_checkouts()
+        if !checkouts && !guessed_cache(cache, d.name(p), grand, markers) { continue }
+        let _ = split.insert(at)
+        let n = build.node.to_u64()
+        if !cargo_output(d.nodes[n].markers) { continue }
+        d.add_item(build)
+    }
+    move split
+}
+
+/// Drops checkouts, where work may live, and the caches that were split.
+priv fn Disk.drop_kept(mut d: Disk, split: std.Set<u32>) {
+    let kept: Vec<Item> = []
+    for it in move std.mem.replace(mut d.items, []) {
+        if split.contains(it.node) { continue }
+        if (d.nodes[it.node.to_u64()].markers & GIT) != 0 && !it.owns_checkouts() { continue }
+        kept.push(it)
+    }
+    d.items = move kept
+}
+
+/// A build is as old as the project around it.
+priv fn Disk.date_items(mut d: Disk) {
+    for i in 0..d.items.len() {
+        let node = d.items[i].node
+        let newest = d.nodes[node.to_u64()].changed
+        if d.items[i].kind.in_project() { newest = std.num.max(newest, d.nodes[d.parent(node).to_u64()].changed) }
+        d.items[i].changed = newest
+    }
+}
+
+/// Drops young temporary files, which running programs may still need, and folders that were not
+/// read completely.
+priv fn Disk.drop_unready(mut d: Disk) {
+    let holes = d.nodes[0].incomplete
+    let kept: Vec<Item> = []
+    for it in move std.mem.replace(mut d.items, []) {
+        if it.kind == .Temp && it.age_days(d.now) < 7 { continue }
+        if holes && it.kind.removable() && d.nodes[it.node.to_u64()].incomplete { continue }
+        kept.push(it)
+    }
+    d.items = move kept
+}
+
+/// Puts the items with the largest first. Also used while the disk is still being read.
+pub fn Disk.sort(mut d: Disk) {
+    let items = std.mem.replace(mut d.items, [])
+    let nodes: view Vec<Node> = d.nodes
+    items.sort_by(|a, b| nodes[b.node.to_u64()].bytes.cmp(nodes[a.node.to_u64()].bytes))
+    d.items = move items
+    d.item_of = std.Map.new()
+    for i in 0..d.items.len() { d.item_of.insert(d.items[i].node, i.to_u32()) }
+}
+
+/// Puts neighbouring folders next to each other.
+pub fn Disk.sort_unreadable(mut d: Disk) {
+    let keyed: Vec<(str, u32)> = []
+    for node in d.unreadable { keyed.push((d.below(node), node)) }
+    keyed.sort_by(|a, b| a.0.cmp(b.0))
+    d.unreadable = []
+    for k in keyed { d.unreadable.push(k.1) }
+}

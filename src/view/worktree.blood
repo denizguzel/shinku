@@ -1,0 +1,42 @@
+/// What the panel says about the picked worktree, and the buttons that check it.
+namespace shinku
+
+priv fn worktree_info(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("git", ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+        let .Some(it) = a.item() else {
+            worktree_line(mut v, "help", if a.list.results.is_empty() { "No worktrees here" } else { "Pick a worktree to check its branch." })
+            worktree_line(mut v, "caution", "Sizes count sources and caches alike.")
+            return
+        }
+        if it.kind != .Tree { return }
+        if a.checking(it.node) {
+            worktree_line(mut v, "checking", "Checking worktree…")
+            return
+        }
+        tree_review(a, mut v, it.node, w)
+        if a.idle() { check_buttons(mut v, w) }
+    }
+}
+
+priv fn tree_review(a: App, mut v: ui.View<Msg>, node: u32, w: f32) {
+    if a.list.reviews.get_view(node) is .Some(r) {
+        say(mut v, "verdict", r.verdict, 14.0, ui.FACE_SEMIBOLD, 1.0)
+        let branch = fit(mut v, r.branch, w, ui.Font.sized(12.5, ui.FACE_MEDIUM), .Middle)
+        worktree_line(mut v, "branch", branch)
+        worktree_line(mut v, "local", r.local)
+        worktree_line(mut v, "remote", r.remote)
+        worktree_line(mut v, "pr", r.pr)
+    } else {
+        worktree_line(mut v, "trust", "Only check repositories that you trust.")
+        worktree_line(mut v, "gh", "gh asks GitHub about this commit.")
+    }
+}
+
+priv fn worktree_line(mut v: ui.View<Msg>, key: str, text: str) { say(mut v, key, text, 12.5, ui.FACE_MEDIUM, 0.78) }
+
+priv fn check_buttons(mut v: ui.View<Msg>, w: f32) {
+    v.row("checks", ui.Box { w: .Fixed(w), h: .Fixed(27.0), gap: 6.0 }) { mut v =>
+        small_button(mut v, "local", "Check Git only", 130.0, 27.0, false, .List(.CheckWorktree(false)))
+        small_button(mut v, "online", "Check Git and GitHub", w - 136.0, 27.0, false, .List(.CheckWorktree(true)))
+    }
+}

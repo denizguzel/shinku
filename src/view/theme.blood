@@ -1,0 +1,102 @@
+/// The blood theme: its colours, its letters and the few looks that the views share.
+namespace shinku
+
+/// Room for the window buttons of macOS.
+const BUTTONS_W: f32 = 88.0
+
+const BG: u32 = 0x0b0809
+const BONE: u32 = 0xf4eae4
+const FRESH: u32 = 0xd8152d
+const DEEP: u32 = 0x4a0410
+const SOLID: u32 = 0x1a1416
+const LIFTED: u32 = 0x2a2123
+
+pub const SERIF: u8 = ui.FACE_USER
+/// New York is not in the family list of macOS, so it is loaded from its file.
+pub const SERIF_FILE: str = "/System/Library/Fonts/NewYork.ttf"
+
+fn ink(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+/// Plain text in bone.
+fn font<M>(mut v: ui.View<M>, size: f32, face: u8, alpha: f32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(BONE, alpha)) })
+}
+
+/// A line of bone text in one call.
+fn say<M>(mut v: ui.View<M>, key: str, text: str, size: f32, face: u8, alpha: f32) {
+    let style = font(mut v, size, face, alpha)
+    v.text(key, text, style)
+}
+
+/// A fixed stretch of empty height.
+fn gap<M>(mut v: ui.View<M>, key: str, h: f32) { v.spacer(key, .Fill, .Fixed(h)) }
+
+/// The shape of everything that is pressed: a rounded box with its label in the middle.
+fn pill(size: f32, face: u8, radius: f32, pad_x: f32, pad_y: f32) -> ui.Style {
+    ui.Style { font: ui.Font.aligned(size, face, .Center), text_trim: .Cap, radius, pad: ui.Insets.xy(pad_x, pad_y) }
+}
+
+/// The red button that removes. Once asked, it turns to bone and waits for the second press.
+fn danger(mut v: ui.View<Msg>, asked: bool, alpha: f32) -> ui.StyleId {
+    let (text, face, hover) = if asked { (DEEP, BONE, 0xffffffu32) } else { (BONE, FRESH, 0xec2a40u32) }
+    v.style(ui.Style { color: .Some(ink(text, 1.0)), bg: .Some(ink(face, 1.0)), hover_bg: .Some(ink(hover, 1.0)), opacity: alpha, ..pill(13.0, ui.FACE_SEMIBOLD, 8.0, 2.0, 5.0) })
+}
+
+/// An everyday button. `on` marks the choice that is in effect.
+fn control(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    let (face, hover) = if on { (0x513339u32, 0x624046u32) } else { (SOLID, LIFTED) }
+    v.style(ui.Style {
+        color: .Some(ink(BONE, if on { 1.0 } else { 0.75 })), hover_color: .Some(ink(BONE, 1.0))
+        bg: .Some(ink(face, 1.0)), hover_bg: .Some(ink(hover, 1.0))
+        ..pill(12.0, ui.FACE_SEMIBOLD, 6.0, 2.0, 4.0)
+    })
+}
+
+/// A button in the everyday look, at a fixed size.
+fn small_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, on: bool, move msg: Msg) {
+    let style = control(mut v, on)
+    v.button_box(key, label, .Fixed(w), .Fixed(h), style, move msg)
+}
+
+/// A dark tray that holds a set of choices side by side.
+fn tray<M>(mut v: ui.View<M>, w: f32, radius: f32) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(ink(SOLID, 1.0)), radius })
+    ui.Box { w: .Fixed(w), pad: ui.Insets.all(3.0), style }
+}
+
+/// A list row that only shows itself under the pointer.
+fn quiet_row<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0)) })
+}
+
+@derive(Copy, Eq) enum Cut { Middle, Front }
+
+/// `s` as wide as `w` allows, with an ellipsis where text was left out. The end always stays:
+/// sibling folders start alike, and a path ends with what matters. Empty when too little fits.
+fn fit<M>(mut v: ui.View<M>, s: str, w: f32, f: ui.Font, cut: Cut) -> str {
+    let full = v.measure_text(s, f)
+    if full <= w { return s.clone() }
+    if w <= 0.0 { return "" }
+    // Where each character starts, so that none is cut in half.
+    let starts: Vec<u64> = []
+    for i in 0..s.len() { if (s.byte(i) & 0xc0) != 0x80 { starts.push(i) } }
+    // Guess from the average width, then close in. This runs each frame, so measure seldom.
+    let keep = std.num.min(starts.len(), (starts.len().to_f32() * w / full).to_u64())
+    loop {
+        if keep < 5 { return "" }
+        let short = elide(s, starts.view_of(), keep, cut)
+        let wide = v.measure_text(short, f)
+        if wide <= w { return short }
+        keep = std.num.min(keep - 1, (keep.to_f32() * w / wide).to_u64())
+        continue()
+    }
+}
+
+/// `length` characters of `s`, one of which is the ellipsis.
+priv fn elide(s: str, starts: [u64], length: u64, cut: Cut) -> str {
+    let head = if cut == .Front { 0u64 } else { (length - 1) / 2 }
+    let tail = length - 1 - head
+    let front = s[0..starts[head]].clone()
+    let back = s[starts[starts.len() - tail]..s.len()].clone()
+    "$front…$back"
+}

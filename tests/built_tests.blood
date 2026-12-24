@@ -1,0 +1,146 @@
+/// Which folders are recognised as something that can be made again, and which never are.
+namespace shinku
+
+/// The label of what `built` says, or "" for a folder it leaves alone.
+priv fn recognised(name: str, own: u32, beside: u32, project: bool = true) -> str {
+    if built(name, own, beside, project) is .Some(k) { k.label() } else { "" }
+}
+
+priv fn guess(name: str, parent: str, grand: str, own: u32) -> str {
+    if guessed(name, parent, grand, own) is .Some(k) { k.label() } else { "" }
+}
+
+test "a build folder counts only next to what can rebuild it" {
+    for (name, own, beside, want) in [
+        ("node_modules", 0u32, PACKAGE, "node_modules")
+        ("node_modules", 0, 0, "")
+        ("node_modules", PACKAGE, CARGO, "")
+        ("Node_Modules", 0, PACKAGE, "")
+        ("target", 0, CARGO, "Rust builds")
+        ("target", CACHE_TAG, 0, "Rust builds")
+        ("target", 0, MAVEN, "Java builds")
+        ("target", 0, 0, "")
+        ("target", 0, CARGO_NON_FILE, "")
+        ("Target", 0, CARGO, "")
+        ("build", 0, PUBSPEC, "Flutter builds")
+        (".dart_tool", 0, 0, "Flutter builds")
+        ("build", 0, GRADLE, "Java builds")
+        ("build", 0, PACKAGE, "")
+        ("build", 0, 0, "")
+        (".gradle", 0, GIT, "Java builds")
+        (".gradle", 0, GRADLE, "Java builds")
+        (".gradle", 0, 0, "")
+        ("Pods", 0, PODFILE, "Xcode")
+        ("Pods", 0, 0, "")
+        ("out", CMAKE_CACHE, 0, "CMake builds")
+        ("out", 0, CMAKE_CACHE, "")
+        (".next", 0, 0, "Web builds")
+        (".nuxt", 0, 0, "Web builds")
+        (".turbo", 0, 0, "Web builds")
+        (".svelte-kit", 0, 0, "Web builds")
+        (".parcel-cache", 0, 0, "Web builds")
+        (".angular", 0, 0, "Web builds")
+        ("env", VENV, 0, "Python envs")
+        ("env", 0, VENV, "")
+        ("__pycache__", 0, 0, "Python envs")
+        (".mypy_cache", 0, 0, "Python envs")
+        (".pytest_cache", 0, 0, "Python envs")
+        (".ruff_cache", 0, 0, "Python envs")
+        (".tox", 0, 0, "Python envs")
+        (".terraform", 0, 0, "Terraform")
+        ("src", 0, PACKAGE | CARGO | MAVEN | GRADLE | PUBSPEC | PODFILE, "")
+        ("dist", 0, PACKAGE, "")
+    ] {
+        assert recognised(name, own, beside) == want
+        // Where no project can be, nothing is a build folder.
+        assert recognised(name, own, beside, false) == ""
+    }
+}
+
+test "a CMake build made inside the sources is not offered" {
+    for extra in [GIT, PACKAGE, CARGO, CARGO_NON_FILE] {
+        assert recognised("app", CMAKE_CACHE | extra, 0) == ""
+    }
+}
+
+test "Cargo's two files identify a target directory with any name and anywhere" {
+    let both = CACHE_TAG | RUSTC_INFO
+    assert cargo_output(both) && cargo_work(both) && cargo_work(CARGO)
+    assert !cargo_output(CACHE_TAG) && !cargo_output(RUSTC_INFO) && !cargo_work(CARGO_NON_FILE)
+    assert recognised("whatever", both, 0, false) == "Rust builds"
+    assert recognised("whatever", CACHE_TAG, 0) == "" && recognised("whatever", RUSTC_INFO, 0) == ""
+}
+
+test "a target folder in other letters needs a parent that ignores case" {
+    let aliases = CARGO | WIN_CARGO_TARGET
+    assert win_cargo_alias_marks(aliases, false, 0) == aliases
+    assert win_cargo_alias_marks(WIN_CARGO_TARGET, true, 0) == WIN_CARGO_TARGET
+    assert win_cargo_alias_marks(WIN_CARGO_TARGET, false, 0) == 0
+    // A case-sensitive folder, and one whose setting could not be asked for.
+    assert win_cargo_alias_marks(aliases, true, 1) == 0
+    assert win_cargo_alias_marks(aliases, true, NONE) == 0
+    assert recognised("TARGET", 0, aliases) == "Rust builds"
+    assert recognised("TARGET", 0, CARGO) == ""
+    assert recognised("TARGET", 0, aliases, false) == ""
+    assert recognised("targets", 0, aliases) == ""
+}
+
+test "a cache is guessed by its place or by its own name" {
+    for (name, parent, grand, own, want) in [
+        ("thing", ".cache", "x", 0u32, "Unknown caches")
+        ("thing", ".cache", "x", CACHE_TAG, "App caches")
+        ("thing", "Caches", "Library", 0, "App caches")
+        ("thing", ".cache", "x", CARGO, "")
+        ("thing", "Caches", "work", 0, "")
+        ("thing", "cache", "x", 0, "")
+        ("out", "p", "x", CACHE_TAG, "App caches")
+        ("tool", "p", "x", CACHE_TAG | VENV, "")
+        ("Code Cache", "p", "x", 0, "App caches")
+        ("GPUCache", "p", "x", 0, "App caches")
+        ("Cache_Data", "p", "x", 0, "App caches")
+        ("CachedData", "p", "x", 0, "App caches")
+        ("CacheStorage", "p", "x", 0, "App caches")
+        ("Cache", "p", "x", 0, "")
+        ("Documents", "p", "x", 0, "")
+    ] {
+        assert guess(name, parent, grand, own) == want
+    }
+}
+
+test "only a folder that nothing but its position names is a guessed cache" {
+    let unknown = Item { node: 1, kind: .Unknown }
+    assert guessed_cache(unknown, ".cache", "x", 0) && guessed_cache(unknown, "Caches", "Library", 0)
+    assert !guessed_cache(unknown, "Caches", "x", 0) && !guessed_cache(unknown, "p", "x", 0)
+    assert !guessed_cache(unknown, ".cache", "x", CACHE_TAG)
+    assert !guessed_cache(Item { rule: 3, ..unknown }, ".cache", "x", 0)
+}
+
+test "projects are looked for in ordinary folders and in any checkout" {
+    assert holds_projects("code", 0, true)
+    assert !holds_projects("code", 0, false)
+    for name in [".vscode", "Slack.app", "node_modules", "Library", "System", "extensions"] {
+        assert !holds_projects(name, 0, true) && !holds_projects(name, 0, false)
+        assert holds_projects(name, GIT, false)
+    }
+    assert holds_projects("agent-1", GIT, false) && !holds_projects("agent-1", 0, false)
+}
+
+test "the names that say something about their folder" {
+    for (name, regular, mark) in [
+        (".git", false, GIT), (".git", true, GIT), (".GIT", false, GIT), (".Git", true, GIT)
+        ("HEAD", true, GIT_HEAD), ("refs", false, GIT_REFS), ("objects", false, GIT_OBJECTS), ("head", true, 0)
+        ("Cargo.toml", true, CARGO), ("Cargo.toml", false, CARGO_NON_FILE), ("cargo.toml", true, 0)
+        ("package.json", true, PACKAGE), ("pyvenv.cfg", true, VENV), ("CACHEDIR.TAG", true, CACHE_TAG), ("pubspec.yaml", true, PUBSPEC)
+        ("build.gradle", true, GRADLE), ("build.gradle.kts", true, GRADLE), ("pom.xml", true, MAVEN), ("Podfile", true, PODFILE)
+        ("CMakeCache.txt", true, CMAKE_CACHE), (".rustc_info.json", true, RUSTC_INFO), ("mix.exs", true, MIX), ("Package.swift", true, SWIFT)
+        ("stack.yaml", true, HASKELL), ("build.zig", true, ZIG), ("build.sbt", true, SBT), ("composer.json", true, COMPOSER)
+        ("project.godot", true, GODOT), ("ProjectSettings", false, UNITY)
+        ("a.csproj", true, DOTNET), ("a.fsproj", true, DOTNET), ("a.vbproj", true, DOTNET), ("a.sln", true, SOLUTION), ("a.slnx", true, SOLUTION)
+        ("a.cabal", true, HASKELL), ("a.uproject", true, UPROJECT), ("a.csproj", false, 0), ("a.SLN", true, 0)
+        ("package.json.bak", true, 0), ("readme", true, 0), ("x", true, 0), ("", true, 0)
+    ] {
+        assert mark_of(std.bytes.of_str(name).view_of(), regular) == mark
+    }
+    assert same(std.bytes.of_str("Pods").view_of(), "Pods") && !same(std.bytes.of_str("pods").view_of(), "Pods")
+    assert ascii_name(std.bytes.of_str("TarGet").view_of(), "target") && !ascii_name(std.bytes.of_str("targets").view_of(), "target")
+}

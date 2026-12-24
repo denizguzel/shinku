@@ -1,0 +1,202 @@
+/// Lists a whole tree of folders with several workers, and hands what they find on in batches.
+namespace shinku
+
+/// A file of this size or more gets a node of its own. Smaller ones only add to their folder.
+const BIG_FILE: u64 = 1_000_000
+
+/// The buffer in which a worker reads a folder.
+const CHUNK: u64 = 256 * 1024
+
+/// A batch is sent when it has this many folders, or this long after the one before.
+priv const FULL_BATCH: u64 = 512
+priv const BATCH_NS: u64 = 30_000_000
+
+/// A folder that is still to be listed. The path has `/` separators, and is bytes because a name on
+/// Unix need not be UTF-8.
+priv struct Work { id: u32, path: std.bytes.Bytes, identity: FolderId = FolderId {} }
+
+pub struct Scan {
+    todo: std.sync.Channel<Work>
+    batches: std.sync.Channel<Batch>
+    /// Folders that are known and not finished.
+    unfinished: std.sync.Atomic<u64>
+    /// Workers that wait for work.
+    idle: std.sync.Atomic<u32>
+    stop: std.sync.Atomic<bool>
+    next_id: std.sync.Atomic<u32>
+    /// Also read the WSL distributions that are not running, which starts them.
+    wake: bool
+}
+
+pub fn Scan.new(wake: bool = false) -> Scan {
+    Scan {
+        todo: std.sync.Channel.unbounded()
+        batches: std.sync.Channel.unbounded()
+        unfinished: std.sync.Atomic.new(0u64)
+        idle: std.sync.Atomic.new(0u32)
+        stop: std.sync.Atomic.new(false)
+        // Zero is the root.
+        next_id: std.sync.Atomic.new(1u32)
+        wake
+    }
+}
+
+pub fn Scan.close(move s: Scan) {
+    (move s.todo).release()
+    (move s.batches).release()
+}
+
+pub fn Scan.cancel(s: Scan) { s.stop.store(true, .Release) }
+
+fn Scan.stopped(s: Scan) -> bool { s.stop.load(.Acquire) }
+
+/// Numbers have no gaps, because the tree is a vector that they index.
+fn Scan.new_id(s: Scan) -> u32 { s.next_id.fetch_add(1u32, .Relaxed) }
+
+/// Reads everything below `root`. Returns when all of it is in the queue that `next` reads.
+pub fn Scan.run(s: Scan, root: str) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process } {
+    let scanner = wsl_scanner()
+    let distros: Vec<Distro> = []
+    if !scanner.is_empty() { distros = wsl_distros(root) }
+    let disks: Vec<Distro> = []
+    let nodes: Vec<u32> = []
+    let news = Batch.new()
+    for d in move distros {
+        if !d.running && !s.wake { news.stopped_distros.push(d.name.clone()); continue }
+        let node = s.new_id()
+        news.mounts.push(Mount { node, place: "$WSL_ROOT${d.name}", file: last_part(d.file) })
+        nodes.push(node)
+        disks.push(move d)
+    }
+    // Before any worker starts: the tree must know a mount before it sees its node.
+    if !news.mounts.is_empty() || !news.stopped_distros.is_empty() { let _ = s.batches.try_send(move news) }
+
+    let top = std.bytes.Bytes.new()
+    top.push_str(root)
+    s.unfinished.store(1u64, .Release)
+    let _ = s.todo.try_send(Work { id: 0, path: move top })
+    let workers = std.num.clamp(std.os.cpu_count(), 2u64, 8u64)
+    scope {
+        let wsl = fork { std.tasks.parallel_for(nodes.len(), |i: u64| -> () { s.read_wsl(nodes[i], disks[i].name, scanner.view_of()) }) }
+        std.tasks.parallel_for(workers, |_: u64| -> () { s.work(disks.view_of(), nodes.view_of()) })
+        wsl.join_ok()
+    }
+    s.batches.close()
+}
+
+/// One worker. It keeps the folders that it finds on its own stack and lists the last one first, so
+/// few paths wait and hardly any folder goes through a channel.
+///
+/// When the scan ends: `unfinished` starts at 1 for the root. A worker adds the folders that it found before
+/// it takes off the finished one, so `unfinished` is zero only when no folder is left on any stack or in
+/// `todo`. The one worker that takes it to zero closes `todo`, which wakes all that wait. Folders are
+/// only put into `todo` by a worker that still has some, so never after that. A cancelled scan counts
+/// the same way, it only stops listing.
+priv fn Scan.work(s: Scan, disks: [Distro], nodes: [u32]) needs { std.os.Libc, Folder } {
+    let pending: Vec<Work> = []
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let out = Batch.new()
+    let sent = std.perf.now_ns()
+    loop {
+        if pending.is_empty() {
+            // Nobody may wait for what a sleeping worker holds.
+            s.send(mut out)
+            let _ = s.idle.fetch_add(1u32, .AcqRel)
+            let more = try { pending.push(s.todo.recv()?); true } catch { std.sync.ChannelClosed {} => false }
+            let _ = s.idle.fetch_sub(1u32, .AcqRel)
+            if !more { break }
+        }
+        let job = try { pending.pop()? } catch { NotFound {} => continue() }
+        let root = job.id == 0
+        let before = pending.len()
+        if !s.stopped() { s.list(job, disks, nodes, mut buf, mut out, mut pending) }
+        let added = pending.len() - before
+        if added > 0 { let _ = s.unfinished.fetch_add(added, .AcqRel) }
+        let last = s.unfinished.fetch_sub(1u64, .AcqRel) == 1
+
+        // The root goes at once: nothing can be drawn without it.
+        let now = std.perf.now_ns()
+        if last || root || out.folders.len() >= FULL_BATCH || now - sent > BATCH_NS {
+            s.send(mut out)
+            sent = now
+        }
+        if last { s.todo.close() }
+        if pending.len() > 1 && s.idle.load(.Acquire) > 0 { s.share(mut pending) }
+        continue()
+    }
+}
+
+/// Gives the older half of a stack away. Those folders are nearest the root, so likely the largest.
+priv fn Scan.share(s: Scan, mut pending: Vec<Work>) {
+    let give = pending.len() / 2
+    let at: u64 = 0
+    for job in move std.mem.replace(mut pending, []) {
+        if at < give { let _ = s.todo.try_send(move job) } else { pending.push(move job) }
+        at += 1
+    }
+}
+
+/// Lists one folder into `out`, and puts the folders in it on `pending`.
+priv fn Scan.list(s: Scan, job: Work, disks: [Distro], nodes: [u32], mut buf: std.bytes.Bytes, mut out: Batch, mut pending: Vec<Work>) needs { std.os.Libc, Folder } {
+    let me = ListedFolder { id: job.id, identity: job.identity, children: Span { start: out.children.len().to_u32() }, shared: Span { start: out.shared.len().to_u32() } }
+    if std.os.target_os() == 2 { s.list_windows(job, disks, nodes, mut buf, mut out, mut me, mut pending) }
+    else { s.list_unix(job, mut buf, mut out, mut me, mut pending) }
+    me.children.end = out.children.len().to_u32()
+    me.shared.end = out.shared.len().to_u32()
+    out.folders.push(me)
+}
+
+/// Hands `out` on and leaves an empty batch. One without folders is not sent: in the stream from a
+/// WSL distribution it means the end.
+fn Scan.send(s: Scan, mut out: Batch) {
+    if out.folders.is_empty() { return }
+    let full = std.mem.replace(mut out, Batch.new())
+    let _ = s.batches.try_send(move full)
+}
+
+/// Waits for the next batch. `.None` when the scan is over and all batches are taken.
+pub fn Scan.next(s: Scan) -> Option<Batch> {
+    try { .Some(s.batches.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+}
+
+/// Merges the batches that wait, for about `budget_ns` at most. False when no more can come.
+pub fn Scan.merge_into(s: Scan, mut d: Disk, budget_ns: u64) -> bool {
+    let start = std.perf.now_ns()
+    loop {
+        match s.batches.try_recv() {
+            .Ok(b) => { d.merge(move b) }
+            .Err(why) => return why is .Empty
+        }
+        if std.perf.now_ns() - start > budget_ns { return true }
+        continue()
+    }
+}
+
+/// Counts a file of the folder `me`. `shared` names its space if other names may reach that too.
+fn Scan.add_file(s: Scan, job: Work, name: [u8], bytes: u64, modified: u32, shared: Option<u64>, mut out: Batch, mut me: ListedFolder) {
+    me.files += 1
+    me.changed = std.num.max(me.changed, modified)
+    let owner = job.id
+    let alone = shared is .None
+    if bytes >= BIG_FILE {
+        owner = s.new_id()
+        // Shared space reaches the tree through its link only, so that it counts once.
+        out.add_child(owner, name, false, if alone { bytes } else { 0 }, modified)
+    } else if alone {
+        me.small_bytes += bytes
+    }
+    if shared is .Some(key) && bytes > 0 { out.shared.push(SharedFile { key, node: owner, bytes }) }
+}
+
+/// Records a folder in the folder of `job`, to be listed later. Its own time counts for age, because
+/// unpacked files can be dated long before they arrived.
+fn Scan.add_folder(s: Scan, job: Work, name: [u8], modified: u32, identity: FolderId, mut out: Batch, mut pending: Vec<Work>) {
+    let id = s.new_id()
+    out.add_child(id, name, true, 0, modified)
+    let path = std.bytes.Bytes.with_capacity(job.path.len() + 1 + name.len)
+    path.push_bytes(job.path.view_of())
+    let above = job.path.view_of()
+    if above.len == 0 || above[above.len - 1] != '/' { path.push_byte('/') }
+    path.push_bytes(name)
+    pending.push(Work { id, path: move path, identity })
+}

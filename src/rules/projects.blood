@@ -1,0 +1,32 @@
+/// Where projects can live. Only there are build folders trusted: a `node_modules` somewhere else
+/// belongs to an installed program, which cannot rebuild it.
+namespace shinku
+
+/// Whether projects can live in a folder. `own` are its markers, `parent` says whether they can live
+/// in the folder around it, and `wsl` that it is in a WSL disk.
+priv fn holds_projects(name: str, own: u32, parent: bool, wsl: bool = false) -> bool {
+    // A checkout is a project wherever it is, so agent worktrees in hidden folders count.
+    if (own & GIT) != 0 { return true }
+    if !parent { return false }
+    if std.os.target_os() == 2 && !wsl { return windows_name_allows(name) }
+    if name.starts_with(".") || name.ends_with(".app") { return false }
+    match name {
+        "Library" | "System" | "extensions" | "node_modules" => false
+        _ => true
+    }
+}
+
+priv fn windows_name_allows(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with(".") || lower.ends_with(".app") { return false }
+    match lower {
+        "library" | "system" | "extensions" | "node_modules" | "appdata" | "windows" | "program files" | "program files (x86)" | "programdata" => false
+        _ => true
+    }
+}
+
+/// Whether projects can live in a Windows folder that was chosen to be read.
+priv fn windows_project_root(root: str) -> bool {
+    for part in root.split("/") { if !windows_name_allows(part) { return false } }
+    true
+}

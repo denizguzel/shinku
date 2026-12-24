@@ -1,0 +1,96 @@
+# The macOS half of ci.yml. GitHub's macOS runners are often short, so nothing waits for them: a
+# release goes out with the Windows and Linux packages, and the macOS one joins it when this is done.
+# Shinku on macOS offers an update only from then on. macos-retry.yml reruns a job that no runner took.
+name: macOS
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and add the macOS package to (empty: build only)'
+        default: ''
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+
+concurrency:
+  group: macos-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ !inputs.tag && github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.TAG || github.ref }}
+          persist-credentials: false
+      - name: Check that the tag agrees with the version in version.blood
+        if: env.TAG
+        run: '[ "$TAG" = "v$(tools/release/version.sh)" ]'
+      - uses: ./.github/actions/blood
+      - name: Test, build and package Shinku
+        run: |
+          set -eu
+          blood pkg fetch
+          blood test
+          blood build shinku.main --release -o shinku
+          packaging/macos.sh shinku "$BLOOD_LICENSES"
+      - name: Test the app in the disk image, then let it update itself
+        run: |
+          set -eu
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/image" release/*.dmg
+          ditto "$RUNNER_TEMP/image/Shinku.app" "$RUNNER_TEMP/Applications/Shinku.app"
+          hdiutil detach -quiet "$RUNNER_TEMP/image"
+          codesign --verify --strict "$RUNNER_TEMP/Applications/Shinku.app"
+          tools/test/unix.sh "$RUNNER_TEMP/Applications/Shinku.app/Contents/MacOS/Shinku"
+          tools/test/update.sh "$RUNNER_TEMP/Applications/Shinku.app" release/*.dmg
+          codesign --verify --strict "$RUNNER_TEMP/Applications/Shinku.app"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: Add the macOS package to the release
+    if: inputs.tag || github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: macos
+          path: release
+      - name: Wait until ci.yml has published the release
+        run: |
+          for _ in $(seq 55); do
+            if gh release view "$TAG" --json tagName > /dev/null 2>&1; then exit 0; fi
+            sleep 60
+          done
+          echo "::error::Release $TAG was not published"
+          exit 1
+      - name: Add the package, then its checksum
+        run: |
+          set -eu
+          gh release download "$TAG" --pattern SHA256SUMS
+          # A rerun replaces the line of the macOS package.
+          { grep -v -e -macos- SHA256SUMS; (cd release && sha256sum -- *.dmg); } > new
+          mv new SHA256SUMS
+          # Shinku offers a release once its package is in SHA256SUMS, so that file goes last.
+          gh release upload "$TAG" release/*.dmg --clobber
+          gh release upload "$TAG" SHA256SUMS --clobber

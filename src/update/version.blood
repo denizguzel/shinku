@@ -1,0 +1,45 @@
+/// The version of this build, and the names of its releases.
+namespace shinku
+
+/// The version of this build. It is set only here: packages and release tags take it from this line.
+pub const VERSION: str = "0.2.0"
+
+priv const RELEASES: str = "https://github.com/denizguzel/shinku/releases"
+
+/// The numbers of a final release such as `1.2.3`.
+priv fn version_numbers(text: str) -> Option<[u64; 3]> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let out = [0u64; 3]
+    for i in 0..3u64 {
+        for k in 0..parts[i].len() { if parts[i].byte(k) < '0' || parts[i].byte(k) > '9' { return .None } }
+        out[i] = try { std.num.parse_u64(parts[i])? } catch { std.Overflow { .. } | std.Malformed { .. } => return .None }
+    }
+    .Some(out)
+}
+
+/// The version at the end of a release's address, when it is newer than `current`.
+fn newer_release(address: str, current: str) -> Option<str> {
+    let prefix = "$RELEASES/tag/v"
+    if !address.starts_with(prefix) { return .None }
+    let version = address[prefix.len()..address.len()].clone()
+    let .Some(there) = version_numbers(version) else { return .None }
+    let .Some(here) = version_numbers(current) else { return .None }
+    for i in 0..3u64 {
+        if there[i] != here[i] { return if there[i] > here[i] { .Some(version) } else { .None } }
+    }
+    .None
+}
+
+/// The page where a release's packages are.
+fn release_page(version: str) -> str { "$RELEASES/tag/v$version" }
+
+/// The address of a release's files.
+fn release_files(version: str) -> str { "$RELEASES/download/v$version" }
+
+/// The package that an update takes. It is the one that runs without installing.
+fn package_name(version: str) -> str {
+    if std.os.target_os() == 2 { "Shinku-$version-windows-x64-portable.zip" }
+    else if std.os.target_os() == 1 { "Shinku-$version-macos-arm64.dmg" }
+    else { "Shinku-$version-linux-x86_64.AppImage" }
+}

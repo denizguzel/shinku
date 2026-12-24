@@ -1,0 +1,91 @@
+/// Puts a new version in place of the old one.
+namespace shinku
+
+/// What an update replaces: the exe, the app bundle or the AppImage. Nothing when Shinku runs in
+/// another way, such as from the .deb, whose files belong to the package manager.
+fn update_target(program: str, appimage: str, appdir: str) -> Option<str> {
+    if std.os.target_os() == 2 { return .Some(program.clone()) }
+    if std.os.target_os() == 1 {
+        let inside = ".app/Contents/MacOS/Shinku"
+        return if program.ends_with(inside) { .Some(program[0..program.len() - inside.len() + 4].clone()) } else { .None }
+    }
+    // A terminal that is an AppImage itself hands its own two variables to what runs in it.
+    if appimage != "" && appdir != "" && program.starts_with("$appdir/") { .Some(appimage.clone()) } else { .None }
+}
+
+fn own_target() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let program = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return .None }
+    update_target(program, std.sys.Env.var("APPIMAGE") ?? "", std.sys.Env.var("APPDIR") ?? "")
+}
+
+/// The program that runs, or nothing when the system does not say.
+fn own_place() -> str needs { std.sys.Process, std.sys.Env } {
+    if own_target() is .Some(target) { return target }
+    try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Puts `new` where `target` is. When that fails the old version goes back, so there is always one.
+fn swap_program(target: str, new: str) -> bool needs { std.sys.Fs } {
+    let old = "$target.update-old"
+    remove_any(old)
+    if !moved(target, old) { return false }
+    if moved(new, target) { return true }
+    let _ = moved(old, target)
+    false
+}
+
+priv fn moved(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes a file, or a folder with everything in it. A missing one is fine.
+priv fn remove_any(path: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.kind == .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Installs a release over `target`. Returns what went wrong, or nothing.
+fn install_update(version: str, files: str, target: str, wishes: std.sync.Channel<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    // Next to the program, so that a rename can put the new version in place.
+    let work = "$target.update"
+    remove_any(work)
+    try { std.sys.Fs.create_dir_mode(work, 448)? } catch { std.sys.IoError { .. } => return "Shinku cannot change its own folder" }
+    let problem = fetch_and_swap(package_name(version), files, target, work, wishes)
+    remove_any(work)
+    if problem == "" { register_version(target, version) }
+    problem
+}
+
+priv fn fetch_and_swap(name: str, files: str, target: str, work: str, wishes: std.sync.Channel<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let (package, sums) = ("$work/$name", "$work/SHA256SUMS")
+    if !download("$files/SHA256SUMS", sums, wishes) || !download("$files/$name", package, wishes) { return "the download failed" }
+    let known = try { has_sum(std.sys.Fs.read_text(sums)?, name, std.sys.Fs.read(package)?.view_of()) } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+    if !known { return "the download does not match its checksum" }
+    let .Some(new) = unpack(package, work) else { return "the download did not unpack" }
+    if swap_program(target, new) { "" } else { "Shinku cannot replace its own file" }
+}
+
+/// Shows the new version under "Installed apps", for a copy that the Windows installer put there.
+priv fn register_version(target: str, version: str) needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target_os() != 2 { return }
+    let folder = std.path.parent(std.text.replace(target, "\\", "/")) ?? ""
+    if !(std.sys.Fs.exists("$folder/unins000.exe") ?? false) { return }
+    // Inno Setup names the key after the AppId in packaging/shinku.iss.
+    let (reg, key) = ("C:\\Windows\\System32\\reg.exe", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6F0B0C1E-5B0B-4B43-9C0A-3D2A6C7E51F4}_is1")
+    if run_tool(reg, ["query", key.clone(), "/v", "DisplayVersion"]) != "" { return }
+    let _ = run_tool(reg, ["add", key.clone(), "/v", "DisplayVersion", "/d", version.clone(), "/f"])
+    let _ = run_tool(reg, ["add", key, "/v", "DisplayName", "/d", "Shinku $version", "/f"])
+}
+
+/// Starts the new version on the same folder.
+fn start_again(target: str, root: str) needs { std.sys.Process } {
+    if std.os.target_os() == 1 { let _ = run_tool("/usr/bin/open", ["-n", target.clone(), "--args", root.clone()]); return }
+    let cmd = std.sys.command(target)
+    std.sys.arg(mut cmd, root)
+    let alone = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, alone)?
+        if (move child).detach() is .Err(failed) { let std.sys.IoDetachError { child: left, error: _ } = move failed; (move left).abort() }
+    } catch { std.sys.IoError { .. } => {} }
+}

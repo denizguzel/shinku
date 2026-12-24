@@ -1,0 +1,111 @@
+/// Shinku finds what can be made again on a disk, and removes what the user chooses.
+namespace shinku
+
+/// The wall clock, in seconds since 1970.
+priv fn seconds_now() -> u32 needs { std.sys.Clock } {
+    std.num.clamp(std.sys.Clock.wall().ns / 1_000_000_000, 0, 0xFFFF_FFFF).to_u32()
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.sys.FsSys
+        std.os.Libc
+        Folder
+        ui.WindowHost
+        Skin
+        TitleBar
+        Volume
+        Remover
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        start(std.os.args())
+    }
+}
+
+priv fn home_folder() -> str needs { std.sys.Env } {
+    if std.os.target_os() == 2 {
+        return (std.sys.Env.var("USERPROFILE") ?? "C:/").replace("\\", "/")
+    }
+    std.sys.Env.var("HOME") ?? "/"
+}
+
+/// The folder to read, from what was asked for. It may not exist.
+priv fn root_of(asked: str, home: str) -> str needs { std.sys.Env, std.sys.FsSys } {
+    if std.os.target_os() == 2 {
+        let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => home.clone() }
+        return windows_root(asked, cwd)
+    }
+    if asked.starts_with("/") { return asked.clone() }
+    std.path.normalize(std.path.join(std.sys.Env.var("PWD") ?? "/", asked))
+}
+
+/// Windows tells a file apart by its attributes. A missing path has every bit set and passes here.
+priv fn is_windows_file(path: str) -> bool needs { Folder } {
+    if std.os.target_os() != 2 { return false }
+    let attrs = Folder.attributes(win_wide(path).view_of())
+    !win_skip(attrs) && (attrs & 16) == 0
+}
+
+priv fn start(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, Folder, ui.WindowHost, Skin, TitleBar, Volume, Remover, std.tasks.Tasks } {
+    if args.len() > 0 && args[0] == "--version" { return print("$VERSION\n") }
+
+    let home = home_folder()
+    let windows = std.os.target_os() == 2
+    let asked = if args.len() > 0 { args[0].clone() } else if windows { home.clone() } else { "/" }
+    let root = root_of(asked, home)
+    if is_windows_file(root) {
+        std.sys.Stdio.eprintln("shinku: $root is not a folder")
+        return 1
+    }
+    let there = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
+    if !there {
+        std.sys.Stdio.eprintln("shinku: $root does not exist")
+        return 1
+    }
+
+    let own = own_place()
+    let app = App.new(short_place(root, home), Disk.new(real_root(root), seconds_now()))
+    app.context.whole = root == "/" || windows && root.len() == 3 && root.ends_with(":/")
+    app.context.volume = space_of(root)
+    app.context.dev = dev_build()
+    app.removal.home = home.clone()
+    app.removal.own = own.clone()
+
+    let mode = if args.len() > 1 { args[1].clone() } else { "" }
+    if mode == "--render" { return shinku.shots.run(move app, args.view_of()[2..args.len()]) }
+    if mode == "--time" { return time_scan(app.disk.root, seconds_now()) }
+    if mode == "--rest" { return list_rest(app.disk.root, seconds_now()) }
+    // The report names the folder as it was asked for, and reads it where it really is.
+    if mode == "--json" { return json_scan(root, app.disk.root, app.context.volume, seconds_now()) }
+    if mode == "--update" { return update_now(args.view_of()[2..args.len()]) }
+    open_window(move app, root, home, own)
+}
+
+/// Runs the window, with one task for slow work and one for updates beside it.
+priv fn open_window(move app: App, root: str, home: str, own: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Folder, ui.WindowHost, Skin, TitleBar, Remover, std.tasks.Tasks } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move jobs).release()
+    let results: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    defer (move results).release()
+    // Versions that the user wants installed.
+    let wishes: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer (move wishes).release()
+
+    let target = own_target()
+    let code: u8 = 0
+    scope {
+        let worker = fork { work_off(jobs, results, home, own) }
+        let updater = fork { keep_current(target.clone(), wishes, results) }
+        code = window(move app, jobs, wishes, results)
+        jobs.close()
+        wishes.close()
+        worker.join_ok()
+        updater.join_ok()
+    }
+    if code == RESTART && target is .Some(program) {
+        start_again(program, root)
+        return 0
+    }
+    code
+}

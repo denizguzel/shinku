@@ -1,0 +1,170 @@
+/// Looks into one linked worktree when the user asks, and advises. It only reads: it never
+/// fetches, pushes or deletes, and nothing goes through a shell.
+namespace shinku
+
+/// What the views show about a worktree. Until a check says otherwise, keep it.
+pub struct Review {
+    branch: str = "Unknown branch"
+    local: str = "Local files not checked"
+    remote: str = "Remotes not checked"
+    /// The commits that the upstream lacks, unless GitHub has them in a branch.
+    unpushed: bool = false
+    pr: str = "Pull request not looked up"
+    verdict: str = "Keep: not everything was checked"
+}
+
+/// What a command prints, trimmed, when it succeeds.
+fn output(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { .Some(out.stdout.trim().clone()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn github_slug(url: str) -> Option<str> {
+    // No other host may name a path of the API.
+    for start in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+        if !url.starts_with(start) { continue }
+        let rest = url[start.len()..url.len()].clone()
+        if rest.ends_with(".git") { rest = rest[0..rest.len() - 4].clone() }
+        let parts = rest.split("/")
+        if parts.len() != 2 || !slug_part(parts[0]) || !slug_part(parts[1]) { return .None }
+        return .Some(rest)
+    }
+    .None
+}
+
+priv fn slug_part(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." { return false }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !fine { return false }
+    }
+    true
+}
+
+/// Sums up the pull requests in `rows`, as lines of commit, state and number, for the commit `head`.
+/// A request that only contains the commit says less than one that ends at it.
+fn pr_status(rows: str, head: str) -> str {
+    let open = ""
+    let merged = ""
+    let closed = ""
+    for row in rows.lines() {
+        let cells = row.split("\t")
+        if cells.len() != 3 || cells[0] != head || cells[2].is_empty() { continue }
+        match cells[1] {
+            "open" => open = cells[2].clone()
+            "merged" => merged = cells[2].clone()
+            "closed" => closed = cells[2].clone()
+            _ => {}
+        }
+    }
+    if !open.is_empty() { "Open PR #$open" }
+    else if !merged.is_empty() { "Merged PR #$merged" }
+    else if !closed.is_empty() { "Closed PR #$closed" }
+    else if rows.is_empty() { "No pull request has this commit" }
+    else { "Only inside a pull request" }
+}
+
+/// Runs Git in the worktree without letting it write, call hooks or go online.
+priv fn read_git(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let dir = path.clone()
+    let distro = ""
+    if wsl_place(path) is .Some(at) { distro = at.0.clone(); dir = at.1.clone() }
+    let mac = std.os.target_os() == 1
+    let program = if mac { "/usr/bin/env" } else if !distro.is_empty() { WSL } else if std.os.target_os() == 2 { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "git" }
+    let cmd = std.sys.command(program)
+    // Apple's older Git has no `--no-lazy-fetch`, so there the environment says it.
+    let first: Vec<str> = if mac { ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "/usr/bin/git"] }
+    else if !distro.is_empty() { ["-d", distro, "--exec", "git", "--no-lazy-fetch"] }
+    else { ["--no-lazy-fetch"] }
+    for a in first { std.sys.arg(mut cmd, a) }
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 6_000_000_000)
+    output(cmd)
+}
+
+/// Asks the GitHub CLI about one commit.
+priv fn ask_github(slug: str, head: str, endpoint: str, jq: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.target_os() == 2 { "C:\\Program Files\\GitHub CLI\\gh.exe" } else { "gh" })
+    for a in ["api", "--hostname", "github.com", "repos/$slug/commits/$head/$endpoint", "--jq", jq.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    output(cmd)
+}
+
+/// Whether the file is there. A check that fails counts as there, to be careful.
+priv fn may_exist(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+priv fn in_progress(git_dir: str) -> bool needs { std.sys.Fs } {
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer", "index.lock"] {
+        if may_exist("$git_dir/$name") { return true }
+    }
+    false
+}
+
+priv fn local_state(status: str) -> str {
+    let ignored = false
+    for line in status.lines() {
+        if line.starts_with("!! ") { ignored = true } else if !line.is_empty() { return "Has changes or new files" }
+    }
+    if ignored { "Has files that Git ignores" } else { "Clean" }
+}
+
+/// What the last fetch says about where `head` is.
+priv fn cached_remote(path: str, head: str, mut r: Review) needs { std.sys.Process } {
+    let upstream = read_git(path, ["rev-parse", "--symbolic-full-name", "@{upstream}"]) ?? ""
+    if upstream.starts_with("refs/remotes/") {
+        if read_git(path, ["rev-list", "--count", "@{upstream}..HEAD"]) is .Some(n) {
+            r.unpushed = n != "0"
+            r.remote = if r.unpushed { "$n not pushed · as of the last fetch" } else { "Pushed · as of the last fetch" }
+            return
+        }
+    }
+    let .Some(branches) = read_git(path, ["branch", "-r", "--contains", head.clone()]) else { return }
+    r.remote = if branches.is_empty() { "In no remote branch · as of the last fetch" } else { "In a remote branch · as of the last fetch" }
+}
+
+priv fn check_github(path: str, head: str, mut r: Review) needs { std.sys.Process } {
+    let origin = read_git(path, ["remote", "get-url", "origin"]) ?? ""
+    let .Some(slug) = github_slug(origin) else { r.pr = "Origin is not on GitHub"; return }
+    if ask_github(slug, head, "branches-where-head", ".[].name") is .Some(tips) {
+        if !tips.is_empty() {
+            r.remote = "Tip of a GitHub branch · just checked"
+            r.unpushed = false
+        }
+    }
+    // Asked in any case: a deleted remote branch does not mean that nothing was merged.
+    let rows = ask_github(slug, head, "pulls", ".[] | \"\\(.head.sha)\\t\\(if .merged_at == null then .state else \"merged\" end)\\t\\(.number)\"")
+    r.pr = if rows is .Some(found) { pr_status(found, head) } else { "No answer from GitHub · is gh set up?" }
+}
+
+fn review_tree(path: str, online: bool) -> Review needs { std.sys.Process, std.sys.Fs } {
+    let r = Review {}
+    let .Some(git_dir) = read_git(path, ["rev-parse", "--absolute-git-dir"]) else { return move r }
+    // Git names the folder as the distribution sees it.
+    if wsl_place(path) is .Some(at) { git_dir = "$WSL_ROOT${at.0}$git_dir" }
+    if !git_dir.contains("/worktrees/") || !(std.sys.Fs.exists("$git_dir/commondir") ?? false) { return move r }
+    let .Some(head) = read_git(path, ["rev-parse", "--verify", "HEAD"]) else { return move r }
+    let branch = read_git(path, ["branch", "--show-current"]) ?? ""
+    let detached = branch.is_empty()
+    r.branch = if detached { "Detached HEAD" } else { move branch }
+    let locked = may_exist("$git_dir/locked")
+    let busy = in_progress(git_dir)
+    if read_git(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none"]) is .Some(status) {
+        r.local = local_state(status)
+    }
+    cached_remote(path, head, mut r)
+    if online { check_github(path, head, mut r) }
+    if locked { r.verdict = "Keep: the worktree is locked" }
+    else if busy { r.verdict = "Keep: a Git operation is unfinished" }
+    else if detached { r.verdict = "Keep: it is on no branch" }
+    else if r.local != "Clean" { r.verdict = "Keep: look at its local files" }
+    else if r.pr.starts_with("Open") { r.verdict = "Keep: its pull request is open" }
+    else if r.unpushed { r.verdict = "Keep: commits are not pushed" }
+    // The commit can have changed while GitHub was asked.
+    else if r.pr.starts_with("Merged") && (read_git(path, ["rev-parse", "HEAD"]) ?? "") == head { r.verdict = "May go: it is merged" }
+    move r
+}

@@ -1,0 +1,49 @@
+/// Deletes a folder in a WSL distribution. Shinku.exe asks its Linux part to do it there, where the
+/// folder can be checked for real: it runs `remove_folder` like Shinku for Linux.
+namespace shinku
+
+/// What the Linux part gets to know about the folder, as arguments.
+fn wsl_request(path: str, identity: FolderId) -> Vec<str> {
+    ["--remove", path.clone(), "${identity.device}", "${identity.ino}", "${identity.seconds}", "${identity.nanos}"]
+}
+
+/// Answers such a request, in the distribution. Returns what went wrong, or nothing.
+pub fn answer_request(args: Vec<str>, home: str) -> str needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder, Remover } {
+    if args.len() != 6 || args[0] != "--remove" { return KEEP_UNSURE }
+    let identity = try {
+        FolderId { device: std.text.parse_u64(args[2])?, ino: std.text.parse_u64(args[3])?, seconds: std.text.parse_u64(args[4])?.to_u32(), nanos: std.text.parse_u64(args[5])?.to_u32() }
+    } catch { _ => return KEEP_UNSURE }
+    remove_folder(args[1], identity, true, home, "")
+}
+
+/// `inner` is the path in the distribution. The answer has to be there and say so: silence is a failure.
+priv fn remove_in_wsl(name: str, inner: str, identity: FolderId) -> str needs { std.sys.Process, Folder } {
+    let scanner = wsl_scanner()
+    if scanner.is_empty() { return "This build cannot remove folders in WSL." }
+    let cmd = std.sys.command(WSL)
+    for a in ["-d", name.clone(), "--cd", "/", "--exec", "sh", "-c", START, "shinku"] { std.sys.arg(mut cmd, a) }
+    for a in wsl_request(inner, identity) { std.sys.arg(mut cmd, a) }
+    let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let raw = std.bytes.Bytes.new()
+    try {
+        let child = std.sys.spawn_io(cmd, pipes)?
+        try {
+            child.write_all(scanner.view_of())?
+            child.close_stdin()
+            loop {
+                let more = try { child.read_stdout_within(mut raw, 1_000_000_000)? } catch {
+                    std.sys.IoError { kind, path } => { if kind is .TimedOut { continue }; fail std.sys.IoError { kind, path } }
+                }
+                if more == 0 { break }
+                continue()
+            }
+        } catch { std.sys.IoError { .. } => {} }
+        (move child).abort()
+    } catch { std.sys.IoError { .. } => return "WSL did not start." }
+    let answer = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
+    if answer == DONE_IN_WSL { "" } else if answer == "" { "WSL did not answer. Rescan to see what is left." } else { answer }
+}
+
+pub const DONE_IN_WSL: str = "removed"
+
+priv const WSL_NO_BIN: str = "WSL has no Recycle Bin. Shinku can only delete this for good."

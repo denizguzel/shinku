@@ -1,0 +1,249 @@
+/// Removing one folder: two requests, and everything that must come between them or after them.
+namespace shinku
+
+test "one request asks, the second starts one removal of the picked folder, later ones nothing" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for node in [ALPHA, BETA, GAMMA] {
+            let a = tree_app(mode)
+            a.act(.Select(.Pick(node)))
+            a.act(.Removal(.Remove))
+            assert confirmation_pending(a) && a.outbox.jobs.is_empty() && a.idle()
+            let_time_pass(mut a)
+            assert a.outbox.jobs.is_empty()
+            a.act(.Removal(.Remove))
+            assert !a.idle() && !confirmation_pending(a) && a.outbox.jobs.len() == 1
+            for _ in 0..4u64 {
+                a.act(.Removal(.Remove))
+                let_time_pass(mut a)
+            }
+            assert a.outbox.jobs.len() == 1 && !confirmation_pending(a)
+            let want = a.disk.path(node)
+            let asked = 0u64
+            if a.outbox.jobs[0] is .Remove { node: n, path, identity, forever } {
+                assert n == node && path == want && forever == (mode == .Forever)
+                assert identity.device == 9 && identity.ino == 100 + node.to_u64()
+                asked += 1
+            }
+            assert asked == 1
+        }
+    }
+}
+
+test "deleting for good ignores a second request that comes at once" {
+    let a = tree_app(.Forever)
+    a.act(.Select(.Pick(ALPHA)))
+    a.act(.Removal(.Remove))
+    a.act(.Removal(.Remove))
+    assert confirmation_pending(a) && a.outbox.jobs.is_empty()
+}
+
+/// A change of view or pick, and what had to be switched on for it to change anything.
+priv struct Change {
+    before: Option<Msg> = .None
+    msg: Msg
+}
+
+priv fn changes_elsewhere() -> Vec<Change> {
+    let list: Vec<Change> = []
+    let plain: Vec<Msg> = [
+        .Select(.Pick(BETA)), .Select(.Pick(ALPHA)), .Map(.Go(WORK)), .Map(.Go(0)), .Back, .Map(.Locate), .List(.Category(.Node)), .List(.Category(.Rust)), .List(.Age(2)), .List(.Age(0)), .List(.Size(1)), .List(.Size(0)),
+        .List(.Search("alp")), .List(.Search("")), .List(.Reset), .List(.MatchesOnly(true)), .List(.Worktrees(true)), .ThreeD(.Show(true)), .ThreeD(.Detail), .ThreeD(.Large), .Scan(.Rescan), .Scan(.Unreadable),
+        .Removal(.ModePage), .Folder(.Reveal)
+    ]
+    for i in 0..plain.len() { list.push(Change { msg: plain[i].clone() }) }
+    list.push(Change { before: .Some(.List(.MatchesOnly(true))), msg: .List(.MatchesOnly(false)) })
+    list.push(Change { before: .Some(.ThreeD(.Show(true))), msg: .ThreeD(.Show(false)) })
+    move list
+}
+
+test "after any change of view or pick, a single request never removes" {
+    let changes = changes_elsewhere()
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for i in 0..changes.len() {
+            let a = tree_app(mode)
+            a.three_d.enabled = true
+            if changes[i].before is .Some(first) { a.act(first.clone()) }
+            a.act(.Select(.Pick(ALPHA)))
+            a.act(.Removal(.Remove))
+            assert confirmation_pending(a)
+            let_time_pass(mut a)
+            a.act(changes[i].msg.clone())
+            assert !confirmation_pending(a)
+            let_time_pass(mut a)
+            a.act(.Removal(.Remove))
+            assert remove_jobs(a) == 0
+        }
+    }
+}
+
+test "a press on the map takes the confirmation back" {
+    let a = tree_app(.Bin)
+    a.act(.Select(.Pick(ALPHA)))
+    a.act(.Removal(.Remove))
+    let_time_pass(mut a)
+    let .Some(c) = cell_of(a, GAMMA) else {
+        assert false
+        return
+    }
+    a.act(.Map(.Press { x: c.place.drawn.x + c.place.drawn.w / 2.0, y: c.place.drawn.y + c.place.drawn.h / 2.0 }))
+    assert !confirmation_pending(a)
+    a.act(.Removal(.Remove))
+    assert remove_jobs(a) == 0
+}
+
+test "moving the pointer keeps the confirmation, so that the button can be pressed" {
+    let a = tree_app(.Bin)
+    a.act(.Select(.Pick(ALPHA)))
+    a.act(.Removal(.Remove))
+    a.act(.Map(.Hover { x: 40.0, y: 40.0 }))
+    a.act(.Map(.Leave))
+    a.act(.List(.TouchCategory { kind: .Node, x: 0.5 }))
+    assert confirmation_pending(a)
+    a.act(.Removal(.Remove))
+    assert remove_jobs(a) == 1
+}
+
+priv const BLOCKERS: u64 = 11
+
+/// Puts the app into one of the states in which the picked thing must not be removed.
+priv fn block_removal(mut a: App, state: u64) {
+    match state {
+        0 => a.removal.mode = .Off
+        1 => a.choice = .Nothing
+        2 => a.choice = .Folder(WORK)
+        3 => a.choice = .Folder(NOTES)
+        4 => a.choice = .Folder(0)
+        // The user's folder is inside the picked one, or the program is.
+        5 => a.removal.home = "${a.disk.path(ALPHA)}/me"
+        6 => a.removal.own = "${a.disk.path(ALPHA)}/shinku"
+        7 => a.removal.home = a.disk.path(ALPHA)
+        8 => a.activity = .Scanning
+        9 => a.activity = .Checking(WORK)
+        // Another folder is still on its way out.
+        _ => a.activity = .Removing(GAMMA)
+    }
+}
+
+test "nothing asks or removes in a state that forbids it, before or between the two requests" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for state in 0..BLOCKERS {
+            for armed_first in [false, true] {
+                let a = tree_app(mode)
+                a.act(.Select(.Pick(ALPHA)))
+                if armed_first {
+                    a.act(.Removal(.Remove))
+                    assert confirmation_pending(a)
+                    let_time_pass(mut a)
+                }
+                block_removal(mut a, state)
+                a.act(.Removal(.Remove))
+                if !armed_first { assert !confirmation_pending(a) }
+                let_time_pass(mut a)
+                a.act(.Removal(.Remove))
+                assert remove_jobs(a) == 0
+            }
+        }
+    }
+}
+
+test "a Trash folder is not moved to the Trash" {
+    let a = tree_app(.Bin)
+    a.act(.Select(.Pick(BINNED)))
+    assert a.picked() == Option.Some(BINNED) && !a.can_remove(BINNED)
+    a.act(.Removal(.Remove))
+    a.act(.Removal(.Remove))
+    assert !confirmation_pending(a) && a.outbox.jobs.is_empty()
+}
+
+test "while one removal runs, another folder cannot be confirmed" {
+    let a = tree_app(.Bin)
+    a.act(.Select(.Pick(ALPHA)))
+    a.act(.Removal(.Remove))
+    a.act(.Removal(.Remove))
+    a.act(.Select(.Pick(BETA)))
+    a.act(.Removal(.Remove))
+    a.act(.Removal(.Remove))
+    assert !a.idle() && !confirmation_pending(a) && remove_jobs(a) == 1
+}
+
+/// Picks `node` and confirms, so that the app now waits for the result.
+priv fn start_removal(mut a: App, node: u32) {
+    a.act(.Select(.Pick(node)))
+    a.act(.Removal(.Remove))
+    let_time_pass(mut a)
+    a.act(.Removal(.Remove))
+    assert !a.idle() && a.outbox.jobs.len() == 1
+}
+
+test "a removed folder leaves the totals of its parents, the results and, in Forever mode, the used space" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for (node, inside) in [(ALPHA, true), (BETA, true), (GAMMA, false)] {
+            let a = tree_app(mode)
+            let gone = a.disk.bytes(node)
+            let (all, work) = (a.disk.bytes(0), a.disk.bytes(WORK))
+            let (all_reclaimable, work_reclaimable) = (a.disk.reclaimable(0), a.disk.reclaimable(WORK))
+            let free = a.context.volume.free
+            let listed = a.list.results.len()
+            start_removal(mut a, node)
+            a.take(.Removed { node, problem: "" })
+            let from_work = if inside { gone } else { 0 }
+            assert a.idle() && !confirmation_pending(a) && a.picked().is_none()
+            assert a.disk.bytes(0) == all - gone && a.disk.bytes(WORK) == work - from_work
+            assert a.disk.reclaimable(0) == all_reclaimable - gone && a.disk.reclaimable(WORK) == work_reclaimable - from_work
+            assert a.context.volume.free == free + (if mode == .Forever { gone } else { 0 })
+            assert a.list.results.len() == listed - 1 && !a.disk.can_remove(node)
+            for i in 0..a.list.results.len() { assert a.disk.items[a.list.results[i].to_u64()].node != node }
+            assert a.panel.note.contains(size_text(gone))
+            assert a.panel.note.contains(if mode == .Forever { "deleted" } else { bin_name() })
+        }
+    }
+}
+
+test "the free space never passes the size of the volume" {
+    let a = tree_app(.Forever)
+    a.context.volume = Space { total: 1_000_000_000, free: 999_000_000 }
+    start_removal(mut a, ALPHA)
+    a.take(.Removed { node: ALPHA, problem: "" })
+    assert a.context.volume.free == a.context.volume.total
+}
+
+test "the cell of a removed folder empties first and then its gap closes" {
+    let a = tree_app(.Bin)
+    let_time_pass(mut a)
+    let .Some(before) = cell_of(a, GAMMA) else {
+        assert false
+        return
+    }
+    assert before.liquid.target > 0.9
+    start_removal(mut a, GAMMA)
+    a.take(.Removed { node: GAMMA, problem: "" })
+    let .Some(emptied) = cell_of(a, GAMMA) else {
+        assert false
+        return
+    }
+    assert emptied.liquid.target == 0.0
+    assert emptied.place.rect.w == before.place.rect.w && emptied.place.rect.h == before.place.rect.h
+    let _ = a.advance(0.2)
+    assert cell_of(a, GAMMA).is_some()
+    for _ in 0..200u64 { let _ = a.advance(0.016) }
+    assert cell_of(a, GAMMA).is_none() && cell_of(a, WORK).is_some()
+}
+
+test "a removal that failed or was refused changes nothing and says why" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for problem in ["In use. Close the app and try again.", "Changed since the scan, or out of reach. Rescan first."] {
+            let a = tree_app(mode)
+            let (all, free) = (a.disk.bytes(0), a.context.volume.free)
+            let listed = a.list.results.len()
+            start_removal(mut a, ALPHA)
+            a.take(.Removed { node: ALPHA, problem: problem.clone() })
+            let_time_pass(mut a)
+            assert a.idle() && !confirmation_pending(a) && a.panel.note == problem
+            assert a.disk.bytes(0) == all && a.context.volume.free == free && a.list.results.len() == listed
+            assert a.can_remove(ALPHA) && cell_of(a, ALPHA).is_some()
+            // Trying again takes two requests again.
+            a.act(.Removal(.Remove))
+            assert confirmation_pending(a) && a.outbox.jobs.len() == 1
+        }
+    }
+}

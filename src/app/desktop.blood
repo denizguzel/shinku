@@ -1,0 +1,29 @@
+/// Opening, showing and copying a folder: actions that leave the window.
+namespace shinku
+
+/// Opening a folder and copying its path work on macOS and Windows.
+fn has_folder_actions() -> bool { std.os.target_os() == 1 || std.os.target_os() == 2 }
+
+fn App.on_folder(mut a: App, msg: FolderMsg) {
+    match msg {
+        .Reveal => a.reveal()
+        .Open => a.use_folder(false)
+        .CopyPath => a.use_folder(true)
+    }
+}
+
+/// Opens the picked folder, or the one on the map, or copies its path.
+priv fn App.use_folder(mut a: App, copy: bool) {
+    if !has_folder_actions() { return }
+    let node = a.picked() ?? a.map.focus
+    // On macOS the data volume is what is read, but people know the disk as `/`.
+    let path = if std.os.target_os() == 1 && a.context.whole && node == 0 { "/" } else { a.disk.path(node) }
+    if copy { a.outbox.clipboard = .Some(move path) }
+    else if a.disk.is_dir(node) { a.outbox.jobs.push(.Desktop(.Open { path: move path })) }
+}
+
+/// Shows the picked item in the file manager.
+priv fn App.reveal(mut a: App) {
+    let .Some(node) = a.picked() else { return }
+    a.outbox.jobs.push(.Desktop(.Reveal { path: a.disk.path(node) }))
+}

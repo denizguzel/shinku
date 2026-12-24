@@ -1,0 +1,107 @@
+/// `--render`: draws the window into a stream of frames, without a window.
+namespace shinku.shots
+
+priv const WIDTH: f32 = 1440.0
+priv const HEIGHT: f32 = 900.0
+priv const FPS: f64 = 60.0
+priv const FRAME_NS: u64 = 16_666_667
+
+/// A batch of the scan and when it arrived, in nanoseconds after the start.
+priv struct Arrival { at: u64, batch: shinku.Batch }
+
+/// What to draw, from the command line.
+@derive(Copy) priv struct Cut {
+    first: f64
+    /// The frame to stop before.
+    end: u64
+    /// How fast the recorded scan plays.
+    speed: f64
+    every: u64
+}
+
+priv fn cut_of(args: [str]) -> Cut {
+    let speed = if args.len() > 2 { std.num.parse_f64(args[2]) ?? 1.0 } else { 1.0 }
+    let every = if args.len() > 3 { std.text.parse_u64(args[3]) ?? 1 } else { 1 }
+    let from = std.num.parse_f64(args[0]) ?? 0.0
+    let to = std.num.parse_f64(args[1]) ?? 0.0
+    Cut { first: from * FPS, end: (to * FPS).to_u64(), speed, every: std.num.max(every, 1u64) }
+}
+
+/// Scans the whole disk first, so that the playback does not depend on how fast this disk is today.
+priv fn record(root: str) -> Vec<Arrival> needs { std.tasks.Tasks, std.os.Libc, shinku.Folder, std.sys.Process } {
+    let found: Vec<Arrival> = []
+    let scan = shinku.Scan.new()
+    defer (move scan).close()
+    let start = std.perf.now_ns()
+    scope {
+        let reader = fork { scan.run(root) }
+        while scan.next() is .Some(batch) { found.push(Arrival { at: std.perf.now_ns() - start, batch: move batch }) }
+        reader.join_ok()
+    }
+    found
+}
+
+/// Writes frames of the app to the output, as raw BGRA. No job is ever handed out, so nothing on the
+/// disk can change.
+pub fn run(move app: shinku.App, args: [str]) -> u8 needs { ui.WindowHost, shinku.Skin, std.sys.Stdio, std.os.Libc, shinku.Folder, std.sys.Process, std.tasks.Tasks } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: shinku ROOT --render FROM TO [SPEED [EVERY]]")
+        return 2
+    }
+    let cut = cut_of(args)
+    let arrivals = record(app.disk.root)
+
+    let sh = ui.Window.open(WIDTH, HEIGHT, "Shinku", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
+    if !sh.is_open() { return 3 }
+    defer sh.close()
+    shinku.load_font(mut sh)
+    if std.os.target_os() == 1 && !shinku.dress(sh) {
+        std.sys.Stdio.eprintln("shinku: the shaders of the window failed")
+        return 6
+    }
+    app.three_d.enabled = shinku.dress_three_d(sh)
+    let scene = ui.Scene.open<shinku.Msg>(2048, WIDTH, HEIGHT)
+    app.resize(WIDTH, HEIGHT)
+    app.act(.Scan(.Rescan))
+    play(mut app, mut sh, mut scene, move arrivals, cut)
+}
+
+priv fn play(mut app: shinku.App, mut sh: ui.Window, mut scene: ui.Scene<shinku.Msg>, move arrivals: Vec<Arrival>, cut: Cut) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let waiting = move arrivals
+    // Taken from the back, so the first to arrive goes there.
+    waiting.reverse()
+    let size = sh.pixel_size().byte_len()
+    let pixels: buf<u8> = std.buf.filled<u8>(size, 0)
+    let slowest: u64 = 0
+    let scan_end: u64 = 0
+    for frame in 0..cut.end {
+        if app.reading() {
+            let now = frame.to_f64() * cut.speed / FPS
+            while !waiting.is_empty() && waiting[waiting.len() - 1].at.to_f64() <= now * 1.0e9 {
+                let next = try { waiting.pop()? } catch { std.NotFound {} => break }
+                let Arrival { batch, .. } = move next
+                app.disk.merge(move batch)
+            }
+            app.scan.took = now.to_f32()
+            app.scan_merged(!waiting.is_empty())
+            scan_end = frame
+        }
+
+        let started = std.perf.now_ns()
+        let _ = app.advance((1.0 / FPS).to_f32())
+        scene.input_with(mut app, .Tick { now_ns: (frame + 1) * FRAME_NS }, shinku.draw) { mut a, move msg, move cmds => a.act(msg); move cmds }
+        scene.invalidate()
+        let kind = scene.step_host_with(app, mut sh, shinku.draw)
+        slowest = std.num.max(slowest, std.perf.now_ns() - started)
+
+        // Frames that are left out were still stepped, so the animation is right in the others.
+        if frame.to_f64() < cut.first || frame % cut.every != 0 { continue }
+        sh.present_offscreen(mut scene, kind, true)
+        let into: [u8] = std.buf.slice_mut<u8>(mut pixels, 0, size)
+        if sh.read_pixels(mut into) != size { return 4 }
+        try { std.sys.Stdio.write_out(into)? } catch { std.sys.IoError { .. } => return 5 }
+    }
+    let ended = shinku.fixed(scan_end.to_f64() / FPS, 1)
+    std.sys.Stdio.eprintln("${app.map.cells.len()} cells, slowest frame on the CPU ${slowest / 1000} µs, scan ended at $ended s")
+    0
+}

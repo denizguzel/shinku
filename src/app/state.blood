@@ -1,0 +1,68 @@
+/// The data that the window shows, in one part for each area. Drawing and disk access are elsewhere.
+namespace shinku
+
+/// The size of the volume and what is free on it, in bytes. Zero when unknown.
+@derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
+
+/// What is read, and where Shinku runs.
+pub struct Context {
+    /// How the window names the folder that is read.
+    place: str
+    /// The root is a whole disk.
+    whole: bool = false
+    volume: Space = Space {}
+    /// A local build.
+    dev: bool = false
+}
+
+/// What the app is busy with. Only one thing at a time.
+pub enum Activity {
+    Idle
+    /// The disk is being read.
+    Scanning
+    /// Git looks at the worktree of this node.
+    Checking(u32)
+    /// One folder is being removed.
+    Removing(u32)
+    /// Several folders are being removed, and not all have answered.
+    RemovingSelection(Progress)
+}
+
+/// The window's size in points.
+@derive(Copy) pub struct WindowSize { w: f32 = 0.0, h: f32 = 0.0 }
+
+/// What the window has to do for the app.
+pub struct Outbox {
+    /// Taken by the window and handed to the workers.
+    jobs: Vec<Job> = []
+    /// A path to put on the clipboard.
+    clipboard: Option<str> = .None
+}
+
+pub struct App {
+    context: Context
+    disk: Disk
+    activity: Activity = .Idle
+    scan: ScanState = ScanState {}
+    map: MapView = MapView {}
+    three_d: ThreeD = ThreeD {}
+    pointer: Pointer = Pointer {}
+    choice: Choice = .Nothing
+    list: ItemList = ItemList {}
+    panel: Panel = Panel {}
+    removal: RemovalState = RemovalState {}
+    update: Update = Update {}
+    looks: Looks = Looks {}
+    window: WindowSize = WindowSize {}
+    outbox: Outbox = Outbox {}
+}
+
+/// An app that has read nothing yet and may remove nothing.
+pub fn App.new(move place: str, move disk: Disk) -> App { App { context: Context { place: move place }, disk: move disk } }
+
+pub fn App.reading(a: App) -> bool { a.activity is .Scanning }
+
+pub fn App.idle(a: App) -> bool { a.activity is .Idle }
+
+/// The reclaimable bytes below the folder that the map shows.
+pub fn App.reclaimable(a: App) -> u64 { a.disk.reclaimable(a.map.focus) }

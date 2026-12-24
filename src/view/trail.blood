@@ -1,0 +1,64 @@
+/// The path in the header. Its folders are buttons that lead back up.
+namespace shinku
+
+/// The folder that the path ends at. A traced file in the 3D view moves it to the deepest layer.
+priv fn trail_end(a: App) -> u32 {
+    if !a.three_d.is_open() || a.three_d.layers.is_empty() || a.three_d.traced() == NONE { return a.map.focus }
+    let layer: view Layer = a.three_d.layers[a.three_d.layers.len() - 1]
+    let inside = layer.branch != NONE && layer.branch != REST && a.disk.is_dir(layer.branch) && a.disk.under(a.three_d.traced(), layer.branch)
+    if inside { layer.branch } else { layer.root }
+}
+
+priv fn trail(a: App, mut v: ui.View<Msg>, w: f32) {
+    let style = v.style(ui.Style { clip_children: true })
+    v.row("trail", ui.Box { w: .Fixed(w), gap: 2.0, align: .Center, style }) { mut v =>
+        let chain: Vec<u32> = [trail_end(a)]
+        while chain[chain.len() - 1] != 0 { chain.push(a.disk.parent(chain[chain.len() - 1])) }
+        chain.reverse()
+        let size: f32 = if w > 400.0 { 15.0 } else { 12.0 }
+        let shown = std.num.min(chain.len(), std.num.max((w / 122.0).to_u64(), 2u64))
+        let each = (w - 12.0) / shown.to_f32() - 26.0
+        root_crumb(a, mut v, size, each)
+        let from = chain.len() - (shown - 1)
+        for i in from..chain.len() {
+            let skipped = i == from && from != 1
+            say(mut v, "sep$i", if skipped { "… ›" } else { "›" }, size, ui.FACE_REGULAR, 0.3)
+            crumb(a, mut v, chain[i], i + 1 == chain.len(), size, each)
+        }
+    }
+}
+
+priv fn root_crumb(a: App, mut v: ui.View<Msg>, size: f32, each: f32) {
+    let os = std.os.target_os()
+    let label = if a.context.whole && os == 1 { "This Mac" }
+        else if a.context.whole && std.os.linux() { "Filesystem" }
+        else if a.context.whole { a.disk.name(0) }
+        else {
+            let name = if a.context.place == "~" { "~" } else { a.disk.name(0) }
+            fit(mut v, name, each, ui.Font.sized(size, ui.FACE_SEMIBOLD), .Middle)
+        }
+    let style = link_style(mut v, size, false)
+    v.button_styled("root", label, style, .Map(.Go(0)))
+}
+
+priv fn crumb(a: App, mut v: ui.View<Msg>, node: u32, last: bool, size: f32, each: f32) {
+    let label = fit(mut v, a.disk.name(node), each, ui.Font.sized(size, ui.FACE_SEMIBOLD), .Middle)
+    let key = "crumb$node"
+    if last && node == a.map.focus {
+        let here = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(ink(BONE, 0.95)), pad: ui.Insets.xy(6.0, 4.0) })
+        v.text(key, label, here)
+        return
+    }
+    let style = link_style(mut v, size, last)
+    let item = a.disk.item_at(node).is_some() && a.disk.reclaimable(node) > 0
+    v.button_styled(key, label, style, if item { .Select(.Pick(node)) } else { .Map(.Go(node)) })
+}
+
+/// A folder of the path that can be pressed. `here` marks the one that the path ends at.
+priv fn link_style(mut v: ui.View<Msg>, size: f32, here: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(size, if here { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), text_trim: .Cap
+        color: .Some(ink(BONE, if here { 0.95 } else { 0.78 })), hover_color: .Some(ink(BONE, 1.0))
+        radius: 6.0, pad: ui.Insets.xy(6.0, 4.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0))
+    })
+}

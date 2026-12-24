@@ -1,0 +1,52 @@
+# A macOS job that no runner takes is cancelled after about 15 minutes, with nothing wrong in the code.
+# This reruns such jobs, right after the run and then every hour for a week. It leaves alone what
+# failed and what somebody cancelled.
+name: Retry macOS
+on:
+  workflow_run:
+    workflows: [macOS]
+    types: [completed]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: macos-retry # one at a time, so that a run is not rerun twice
+
+jobs:
+  retry:
+    name: Rerun the jobs that no runner took
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EVENT_RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - run: |
+          runs=$EVENT_RUN
+          if [ -z "$runs" ]; then
+            # Every release of the week and the newest push to master.
+            since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+            runs=$(gh run list --workflow macos.yml --created ">=$since" --limit 100 --json databaseId,headBranch --jq '
+              (map(select(.headBranch == "master"))[:1] + map(select(.headBranch | startswith("v"))))[].databaseId')
+          fi
+          for run in $runs; do
+            # Only a run that is over and in which every job that did not pass was cancelled.
+            # shellcheck disable=SC2016 # jq expands $bad
+            jobs=$(gh run view "$run" --json status,jobs --jq '
+              [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")] as $bad
+              | if .status == "completed" and ($bad | length > 0 and all(.conclusion == "cancelled")) then $bad[].databaseId else empty end')
+            for job in $jobs; do
+              if gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q 'not acquired by Runner'; then
+                echo "Rerun $run"
+                gh run rerun "$run" --failed
+                break
+              fi
+            done
+          done

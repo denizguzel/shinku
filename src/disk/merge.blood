@@ -1,0 +1,159 @@
+/// Builds the tree from the batches of a scan, and says of each folder whether it can go. Batches
+/// come in any order, and a folder can only take its place once its parent has.
+namespace shinku
+
+/// A folder that waits for its parent: in which of the unplaced batches, and which one in it.
+@derive(Copy) priv struct Place { batch: u32, folder: u32 }
+
+pub fn Disk.merge(mut d: Disk, move b: Batch) {
+    for m in move std.mem.replace(mut b.mounts, []) { d.mounts.push(m) }
+    for name in move std.mem.replace(mut b.stopped_distros, []) { d.stopped_distros.push(name) }
+    // Folders whose parent has just arrived. A list and not recursion, as a tree can be very deep.
+    let freed: Vec<Place> = []
+    let slot = d.unplaced.batches.len().to_u32()
+    let waits = false
+    for i in 0..b.folders.len() {
+        let id = b.folders[i].id
+        if id.to_u64() < d.nodes.len() && d.nodes[id.to_u64()].role != .Unlisted { d.apply(b, i, mut freed) }
+        else {
+            d.unplaced.folders.insert(id, Place { batch: slot, folder: i.to_u32() })
+            waits = true
+        }
+    }
+    if waits { d.unplaced.batches.push(move b) }
+    loop {
+        let place = try { freed.pop()? } catch { NotFound {} => break }
+        // Out of the tree while it is read, and back to the same place, which others name.
+        let i = place.batch.to_u64()
+        let batch = std.mem.replace(mut d.unplaced.batches[i], Batch.new())
+        d.apply(batch, place.folder.to_u64(), mut freed)
+        d.unplaced.batches[i] = move batch
+        continue()
+    }
+    if d.unplaced.folders.len() == 0 { d.unplaced.batches = [] }
+}
+
+/// Puts one listed folder, whose node exists, and what is in it into the tree.
+priv fn Disk.apply(mut d: Disk, b: Batch, at: u64, mut freed: Vec<Place>) {
+    let l = b.folders[at]
+    let i = l.id.to_u64()
+    d.nodes[i].markers = if (l.markers & BARE) == BARE { l.markers | GIT } else { l.markers }
+    if (l.markers & LINKED) != 0 { d.worktrees.push(l.id) }
+    d.nodes[i].changed = std.num.max(d.nodes[i].changed, l.changed)
+    d.files += l.files.to_u64()
+    if l.denied || l.skipped { d.mark_incomplete(l.id) }
+    if l.denied { d.unreadable.push(l.id) }
+    let bare = (l.markers & BARE) == BARE
+    if l.id == 0 {
+        if std.os.target_os() == 2 && (l.denied || l.skipped || bare) { d.nodes[0].role = .Plain }
+    } else if d.mount_at(l.id) is .None {
+        d.judge(l)
+    }
+
+    let folder = d.nodes[i]
+    let inside = folder.role.reclaimable()
+    let counts = inside && !d.in_temp(l.id)
+    let total = l.small_bytes
+    for k in l.children.start..l.children.end {
+        let child = b.children[k.to_u64()]
+        let n = child.id.to_u64()
+        while d.nodes.len() <= n { d.nodes.push(Node {}) }
+        let name_at = d.names.len().to_u32()
+        d.names.push_bytes(b.names.view_range(child.name_at.to_u64(), child.name_at.to_u64() + child.name_len.to_u64()))
+        let mount = d.mount_at(child.id)
+        // The disk file of a mount counts by what is in it. Its own size is kept for the rest.
+        let bytes = if mount is .Some(m) { d.mounts[m].bytes = child.bytes; 0 } else { child.bytes }
+        total += bytes
+        let role: Role = if mount is .Some(_) { .Projects } else if inside { .Within } else { folder.role }
+        d.nodes[n] = Node {
+            bytes, reclaimable: if counts { bytes } else { 0 }, parent: l.id, next_sibling: d.nodes[i].first_child
+            name_at, name_len: child.name_len, changed: child.changed, dir: child.dir, role, wsl: folder.wsl || mount is .Some(_)
+        }
+        d.nodes[i].first_child = child.id
+        if d.unplaced.folders.len() > 0 && d.unplaced.folders.remove(child.id) is .Some(place) { freed.push(place) }
+    }
+    d.add_bytes(l.id, total)
+    for k in l.shared.start..l.shared.end {
+        let file = b.shared[k.to_u64()]
+        // The folder that is found first gets the shared space.
+        if d.shared_counted.insert(file.key) { d.add_bytes(file.node, file.bytes) }
+    }
+}
+
+/// A folder with something missing in it is incomplete, and so is all above it.
+priv fn Disk.mark_incomplete(mut d: Disk, node: u32) {
+    let at = node.to_u64()
+    while !d.nodes[at].incomplete {
+        d.nodes[at].incomplete = true
+        at = d.nodes[at].parent.to_u64()
+    }
+}
+
+/// The names in a folder tell what it is.
+priv fn Disk.judge(mut d: Disk, l: ListedFolder) {
+    let node = l.id
+    let i = node.to_u64()
+    let own = d.nodes[i]
+    if own.role == .Within {
+        // Cargo's work in a cache is looked at again when the scan is over.
+        if cargo_work(own.markers) { d.cargo_builds.push(Item { node, kind: .Rust, identity: l.identity }) }
+        return
+    }
+    if (own.markers & BARE) == BARE { d.nodes[i].role = .Plain; return }
+    // A checkout is work, whatever it is called.
+    if (own.markers & GIT) != 0 { d.nodes[i].role = .Projects; return }
+    let p = own.parent
+    let above = d.nodes[p.to_u64()]
+    let project = above.role == .Projects
+    let name = d.name(node)
+    let rule = NO_RULE
+    let kind = built(name, own.markers, above.markers, project)
+    if kind is .None {
+        // A rule without a kind keeps the folder, so nothing is guessed then.
+        if d.rule_for(node, above.markers, project) is .Some(ix) {
+            rule = ix
+            kind = d.rules.all[ix.to_u64()].kind
+        } else {
+            kind = guessed(name, d.name(p), if p == 0 { "" } else { d.name(above.parent) }, own.markers)
+        }
+    }
+    if kind is .Some(k) {
+        let item = Item { node, kind: k, rule, identity: l.identity }
+        if k == .Caches || k == .Unknown { item.kind = k.for_app(d.app_of(item)) }
+        d.kind_totals[item.kind.ix()].count += 1
+        d.add_item(item)
+    } else {
+        d.nodes[i].role = if holds_projects(name, own.markers, project, own.wsl) { .Projects } else { .Plain }
+    }
+}
+
+/// Whether the node is in a temporary folder. What is in those counts as reclaimable only when its age is known.
+priv fn Disk.in_temp(d: Disk, node: u32) -> bool {
+    let at = node
+    while d.nodes[at.to_u64()].role == .Within { at = d.parent(at) }
+    if d.nodes[at.to_u64()].role != .Reclaimable { return false }
+    let ix = d.item_of.get(at) ?? NONE
+    ix != NONE && d.items[ix.to_u64()].kind == .Temp
+}
+
+/// Adds bytes to a node and to all above it. Where the node is decides whether they are reclaimable.
+fn Disk.add_bytes(mut d: Disk, node: u32, bytes: u64) {
+    if bytes == 0 { return }
+    let role = d.nodes[node.to_u64()].role
+    let reclaimable = role.reclaimable() && !d.in_temp(node)
+    let at = node
+    loop {
+        let i = at.to_u64()
+        d.nodes[i].bytes += bytes
+        if reclaimable {
+            d.nodes[i].reclaimable += bytes
+            if d.nodes[i].role == .Reclaimable {
+                let ix = d.item_of.get(at) ?? NONE
+                if ix != NONE { d.kind_totals[d.items[ix.to_u64()].kind.ix()].bytes += bytes }
+            }
+        }
+        if at == 0 { break }
+        at = d.nodes[i].parent
+        continue()
+    }
+}

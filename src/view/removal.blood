@@ -1,0 +1,59 @@
+/// Delete mode: its button in the header, and the pages that explain it before anything changes.
+namespace shinku
+
+/// The label of the header button and its width. Small windows get the short one.
+priv fn mode_label(a: App, short: bool) -> (str, f32) {
+    match a.removal.mode {
+        .Off => if short { ("Delete…", 62.0) } else { ("Delete mode", 92.0) }
+        .Bin => if short { ("Delete on", 72.0) } else { ("Delete mode on", 112.0) }
+        .Forever => if short { ("For good", 72.0) } else { ("Deletes for good", 118.0) }
+    }
+}
+
+priv fn mode_button(a: App, mut v: ui.View<Msg>, short: bool) {
+    let (label, wide) = mode_label(a, short)
+    let style = if a.removal.mode == .Off { control(mut v, a.panel.cover != .None) } else {
+        v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(2.0, 4.0), color: .Some(ink(mood(a, BONE, BONE, DEEP), 1.0)), bg: .Some(ink(mood(a, SOLID, FRESH, BONE), 1.0)), hover_bg: .Some(ink(if a.removal.mode == .Forever { 0xffffff } else { 0xec2a40 }, 1.0)) })
+    }
+    v.button_box("mode", label, .Fixed(wide), .Fixed(26.0), style, .Removal(.ModePage))
+}
+
+priv fn removal_panel(a: App, mut v: ui.View<Msg>, w: f32) {
+    let bin = bin_name()
+    let ask = a.panel.cover == .DeleteForever
+    let title = if ask { "Delete for good?" } else { match a.removal.mode { .Off => "Turn on delete mode?", .Bin => "Delete mode is on", .Forever => "Folders are deleted for good" } }
+    v.text("title", title, font(mut v, 19.0, ui.FACE_SEMIBOLD, 1.0))
+    v.spacer("titleGap", .Fill, .Fixed(12.0))
+    if ask {
+        line(mut v, "gone", "Folders will skip the $bin. You cannot get them back, not even with Shinku.", w, true)
+        line(mut v, "space", "This frees the space at once.", w, false)
+        line(mut v, "still", "Shinku still asks before each folder, and forgets this choice when it closes.", w, false)
+    } else if a.removal.mode == .Off {
+        line(mut v, "can", "Shinku can then remove the folders that you choose. Check that you do not need them: red is only a suggestion.", w, true)
+        line(mut v, "bin", "They go to the $bin, where you can restore them. If a folder does not fit, Shinku leaves it alone.", w, false)
+        line(mut v, "apps", "Close the apps that use them first. Large downloads can take long to come back.", w, false)
+        line(mut v, "start", "Delete mode is off each time Shinku starts.", w, false)
+    } else if a.removal.mode == .Bin {
+        line(mut v, "bin", "Folders go to the $bin, where you can restore them. Empty it to free the space.", w, false)
+        line(mut v, "how", "Select a folder, or check several in the list.", w, false)
+    } else {
+        line(mut v, "gone", "Folders skip the $bin. You cannot get them back.", w, true)
+    }
+    v.spacer("buttonGap", .Fill, .Fixed(8.0))
+    let half = (w - 8.0) * 0.5
+    v.row("choice", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+        v.button_box("cancel", if ask || a.removal.mode == .Off { "Cancel" } else { "Close" }, .Fixed(half), .Fixed(34.0), control(mut v, false), .Removal(.ModePage))
+        if ask { v.button_box("go", "Allow", .Fixed(half), .Fixed(34.0), danger(mut v, false, 1.0), .Removal(.Allow(.Forever))) }
+        else if a.removal.mode == .Off { v.button_box("go", "Turn on", .Fixed(half), .Fixed(34.0), danger(mut v, false, 1.0), .Removal(.Allow(.Bin))) }
+        else { v.button_box("off", "Turn off", .Fixed(half), .Fixed(34.0), control(mut v, true), .Removal(.Allow(.Off))) }
+    }
+    if ask || a.removal.mode == .Off { return }
+    v.spacer("moreGap", .Fill, .Fixed(8.0))
+    if a.removal.mode == .Bin { v.button_box("more", "Delete for good instead…", .Fixed(w), .Fixed(30.0), control(mut v, false), .Removal(.AskForever)) }
+    else { v.button_box("less", "Use the $bin again", .Fixed(w), .Fixed(30.0), control(mut v, false), .Removal(.Allow(.Bin))) }
+}
+
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, strong: bool) {
+    v.text_box(key, text, .Fixed(w), .Hug, font(mut v, 13.0, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if strong { 1.0 } else { 0.78 }))
+    v.spacer("$key.gap", .Fill, .Fixed(10.0))
+}

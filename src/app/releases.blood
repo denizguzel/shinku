@@ -1,0 +1,46 @@
+/// A newer release: whether there is one, and how far the update to it is.
+namespace shinku
+
+pub struct Update {
+    version: Option<str> = .None
+    stage: Stage = .Offer
+    /// Why the last update failed.
+    problem: str = ""
+}
+
+/// What the update button does depends on how far the update is.
+fn App.on_update(mut a: App, msg: UpdateMsg) {
+    match msg { .Press => {} }
+    let .Some(version) = a.update.version.clone() else { return }
+    if version == "" { return }
+    match a.update.stage {
+        .Offer => {
+            a.update.stage = .Loading
+            a.outbox.jobs.push(.Update { version: move version })
+        }
+        .Loading => {}
+        .Ready => a.update.stage = .Restarting
+        .Restarting => {}
+        .Page => a.outbox.jobs.push(.Desktop(.Page { address: release_page(version) }))
+    }
+}
+
+fn App.update_news(mut a: App, move news: UpdateNews) {
+    match move news {
+        .Newer { version, here } => {
+            // A running or finished update is not disturbed.
+            if a.update.stage == .Loading || a.update.stage == .Ready || a.update.stage == .Restarting { return }
+            a.update.version = .Some(move version)
+            a.update.stage = if here { .Offer } else { .Page }
+        }
+        .Finished { problem } => {
+            if problem == "" {
+                a.update.stage = .Ready
+                a.update.problem = ""
+            } else {
+                a.update.stage = .Page
+                a.update.problem = "Could not update: $problem. The button opens the release page."
+            }
+        }
+    }
+}

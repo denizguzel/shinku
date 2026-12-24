@@ -1,0 +1,60 @@
+/// How the window looks while Shinku may remove things: warmer in delete mode, and blood red with
+/// warning stripes when nothing can be brought back. `App.warmth` and `App.heat` fade it in.
+namespace shinku
+
+/// The strip between the header and the map.
+priv const BAND_H: f32 = 7.0
+
+priv fn mixed(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let (x, y) = (((a >> shift) & 0xff).to_f32(), ((b >> shift) & 0xff).to_f32())
+        out = out | ((x + (y - x) * std.num.clamp(t, 0.0, 1.0)).round().to_u32() << shift)
+    }
+    out
+}
+
+/// A colour of the quiet window, on its way to that of the mode.
+priv fn mood(a: App, quiet: u32, warm: u32, hot: u32) -> u32 { mixed(mixed(quiet, warm, a.looks.warmth), hot, a.looks.heat) }
+
+priv fn backdrop(a: App) -> ui.Color { ink(mood(a, BG, 0x1a080d, 0x32040d), 1.0) }
+
+/// The outline of the map.
+priv fn map_frame(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if a.looks.warmth < 0.01 { return }
+    let line = 1.0 + a.looks.heat
+    v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), radius: 5.0, fill: ui.Color.clear(), border_w: line, border_color: ink(mood(a, FRESH, FRESH, 0xff5a4d), 0.85 * a.looks.warmth) }) }
+}
+
+/// A line above the map that grows from its middle, and turns into stripes when the mode is final.
+priv fn warning_band(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.stack("band", ui.Box { w: .Fixed(w), h: .Fixed(BAND_H) }) { mut v =>
+        if a.looks.warmth < 0.01 { return }
+        let long = w * a.looks.warmth
+        let left = (w - long) * 0.5
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 3.0, long, 2.0), radius: 1.0, fill: ink(FRESH, a.looks.warmth * (1.0 - a.looks.heat)) })
+        if a.looks.heat < 0.01 { return }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 6.0), fill: ink(0x16020a, a.looks.heat) })
+        // Each row of a stripe is one point further to the left.
+        let step: f32 = 18.0
+        for i in 0..(w / step).to_u64() + 1 {
+            for row in 0..6u64 {
+                let x = i.to_f32() * step - row.to_f32()
+                let from = std.num.max(0.0, x)
+                let to = std.num.min(w, x + 9.0)
+                if to > from { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, row.to_f32(), to - from, 1.0), fill: ink(0xff4a43, a.looks.heat) }) }
+            }
+        }
+    }
+}
+
+/// Fades to the look of the mode. False when it has arrived.
+fn App.advance_mood(mut a: App, dt: f32) -> bool {
+    let warm: f32 = if a.removal.mode == .Off { 0.0 } else { 1.0 }
+    let hot: f32 = if a.removal.mode == .Forever { 1.0 } else { 0.0 }
+    if a.looks.warmth == warm && a.looks.heat == hot { return false }
+    let ease = 1.0 - std.f32.exp(-dt * 7.0)
+    a.looks.warmth = if (warm - a.looks.warmth).abs() < 0.01 { warm } else { a.looks.warmth + (warm - a.looks.warmth) * ease }
+    a.looks.heat = if (hot - a.looks.heat).abs() < 0.01 { hot } else { a.looks.heat + (hot - a.looks.heat) * ease }
+    true
+}

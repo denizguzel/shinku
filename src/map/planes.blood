@@ -1,0 +1,92 @@
+/// Where the planes of the 3D view are on the screen, and what is under the pointer there.
+namespace shinku
+
+/// The room below the planes for the hint, and above them.
+priv const HINT_H: f32 = 34.0
+priv const HEAD_H: f32 = 10.0
+
+/// Room on the left for the names of the levels.
+priv fn gutter(map_w: f32) -> f32 { if map_w > 720.0 { 128.0 } else { 88.0 } }
+
+/// The flat map as a parallelogram: `(x, y)` is where its top left corner goes, `u` and `v` are its
+/// width and height there, `a` how far its top edge drops per point to the right, `b` how far its
+/// left edge moves right per point down. `w` and `h` are the size of the flat map.
+@derive(Copy) struct P { x: f32, y: f32, u: f32, v: f32, a: f32, b: f32, w: f32, h: f32 }
+
+/// The box around a parallelogram and how much of it the slant takes.
+@derive(Copy) priv struct Box { at: ui.Rect, lean: f32, drop: f32 }
+
+fn App.plane(a: App, i: u64) -> P {
+    let full = a.map_rect()
+    let count = std.num.max(a.three_d.layers.len(), 1u64)
+    // Where the layer grows from: the flat map, or the branch cell of the layer above.
+    let start = full
+    for k in 0..std.num.min(i, a.three_d.layers.len()) { start = carry(a.three_d.layers[k].anchor, full, start) }
+
+    let slant = a.three_d.turn * 0.09
+    let shear = -a.three_d.turn * 0.9
+    let slot = (full.h - HINT_H - HEAD_H) / count.to_f32()
+    let left = gutter(full.w)
+    let room = std.num.max(full.w - left - 14.0, 40.0)
+    let tall = std.num.max(std.num.min(slot * 0.84, full.h * 0.62), 8.0)
+    let lean = std.num.min(shear.abs() * tall, room * 0.3)
+    let u = room - lean
+    // A wide plane may only tilt so far, or nothing is left of its height.
+    let drop = std.num.min(slant.abs() * u, tall * 0.3)
+    let to = ui.Rect.new(left, HEAD_H + i.to_f32() * slot + (slot - tall) * 0.4, room, tall)
+
+    let e = a.three_d.ease()
+    let now = Box { at: between(start, to, e), lean: lean * e, drop: drop * e }
+    let width = std.num.max(now.at.w - now.lean, 1.0)
+    let height = std.num.max(now.at.h - now.drop, 1.0)
+    let across = if slant < 0.0 { -now.drop / width } else { now.drop / width }
+    let down = if shear < 0.0 { -now.lean / height } else { now.lean / height }
+    P {
+        x: now.at.x + if down < 0.0 { now.lean } else { 0.0 }
+        y: now.at.y + if across < 0.0 { now.drop } else { 0.0 }
+        u: width, v: height, a: across, b: down, w: full.w, h: full.h
+    }
+}
+
+/// The screen position of a point of the flat map, given as fractions of it.
+fn P.spot(m: P, s: f32, t: f32) -> (f32, f32) {
+    (m.x + s * m.u + t * m.v * m.b, m.y + s * m.u * m.a + t * m.v)
+}
+
+/// The screen position of the centre of the flat rect `r`.
+fn P.point(m: P, r: ui.Rect, full: ui.Rect) -> (f32, f32) {
+    m.spot((r.x + r.w * 0.5 - full.x) / full.w, (r.y + r.h * 0.5 - full.y) / full.h)
+}
+
+/// The point of the flat map that is shown at a point of the screen, if the plane is there.
+fn P.back(m: P, x: f32, y: f32) -> Option<(f32, f32)> {
+    let dx = x - m.x
+    let dy = y - m.y
+    let det = 1.0 - m.a * m.b
+    let s = (dx - m.b * dy) / (m.u * det)
+    let t = (dy - m.a * dx) / (m.v * det)
+    if s < 0.0 || s >= 1.0 || t < 0.0 || t >= 1.0 { return .None }
+    .Some((s * m.w, t * m.h))
+}
+
+/// The node under the pointer. With `open`, or without detail, only the cells of the top level count.
+fn App.layer_hit(a: App, x: f32, y: f32, open: bool) -> Option<u32> {
+    let i = a.three_d.layers.len()
+    while i > 0 {
+        i -= 1
+        let m = a.plane(i)
+        let .Some(flat) = m.back(x, y) else { continue }
+        let layer: view Layer = a.three_d.layers[i]
+        let .Some(found) = hit(layer.tiles, flat.0, flat.1) else { continue }
+        let c = layer.tiles[found]
+        if open || !a.three_d.detail {
+            while c.depth > 0 { c = layer.tiles[c.frame.to_u64()] }
+        }
+        if c.node == REST {
+            if c.frame == NONE { return .None }
+            c = layer.tiles[c.frame.to_u64()]
+        }
+        return .Some(c.node)
+    }
+    .None
+}

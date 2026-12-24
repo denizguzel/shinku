@@ -1,0 +1,78 @@
+/// Moves between folders.
+namespace shinku
+
+fn App.on_map(mut a: App, msg: MapMsg) {
+    match msg {
+        .Go(node) => a.open_folder(node)
+        .Locate => if a.picked() is .Some(node) { a.go(a.disk.parent(node)) }
+        .Hover { x, y } => a.hover_at(x, y)
+        .Leave => a.pointer_left()
+        .Press { x, y } => a.press_at(x, y)
+        .Release { x, y } => a.release(x, y)
+    }
+}
+
+/// Shows `node`, a folder inside or around the one on the map, and zooms there.
+fn App.go(mut a: App, node: u32) {
+    if node == a.map.focus { a.restack(); return }
+    let from = a.map.focus
+    let inward = a.disk.under(node, from)
+    // With the cells set aside, the new ones carry nothing over from another folder.
+    a.map.zoom.previous = move a.map.cells
+    a.map.cells = []
+    a.map.focus = node
+    if !a.reading() { a.refilter() }
+    a.lay_out(true)
+    a.settle_in(if inward { 46.0 } else { -46.0 })
+
+    // The zoom is anchored where the inner folder sits on the map of the outer one.
+    let spot = if inward { folder_rect(a.disk, a.map.zoom.previous, node) } else { folder_rect(a.disk, a.map.cells, from) }
+    let (w, h) = a.map_size()
+    a.map.zoom.anchor = spot ?? ui.Rect.new(0.35 * w, 0.35 * h, 0.3 * w, 0.3 * h)
+    a.map.zoom.inward = inward
+    a.map.zoom.progress = 0.0
+    a.pointer.over = .None
+}
+
+/// A new folder is there at once, full and still swinging from the move.
+priv fn App.settle_in(mut a: App, force: f32) {
+    for c in mut a.map.cells {
+        c.place.drawn = c.place.rect
+        c.place.now = c.place.rest
+        c.opacity = 1.0
+        c.liquid.level = c.liquid.target
+        c.liquid.roughness = 0.5
+        c.splash(0.0, force)
+    }
+}
+
+/// Where `node` is on a map, or else the nearest folder around it that is large enough to be there.
+priv fn folder_rect(d: Disk, cs: Vec<Cell>, node: u32) -> Option<ui.Rect> {
+    let at = node
+    while at != 0 {
+        for c in cs { if c.node == at || c.outer == at { return .Some(c.place.drawn) } }
+        at = d.parent(at)
+    }
+    .None
+}
+
+/// A folder that was chosen by name, in the breadcrumbs or a list.
+fn App.open_folder(mut a: App, node: u32) {
+    a.choice = .Nothing
+    a.panel.note = ""
+    a.pointer = Pointer {}
+    a.three_d.drag = .None
+    // The 3D view then shows the folder itself instead of the way to its largest file.
+    a.three_d.trace = if a.three_d.stance == .Flat { .Unset } else { .Overview }
+    a.go(node)
+}
+
+/// Lets go of the picked folder first, then goes to the folder around this one.
+fn App.go_back(mut a: App) {
+    if a.choice is .Folder(_) {
+        a.choice = .Nothing
+        a.panel.note = ""
+        return
+    }
+    a.go(a.disk.parent(a.map.focus))
+}

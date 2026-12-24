@@ -1,0 +1,58 @@
+/// Reading the disk: how far it is, what comes of it, and reading it again.
+namespace shinku
+
+@derive(Copy) pub struct ScanState {
+    /// Above zero when merged data is newer than the layout, then the seconds since.
+    unshown: f32 = 0.0
+    /// Seconds the scan took so far.
+    took: f32 = 0.0
+    /// Start the WSL distributions that are stopped, to look inside.
+    wake: bool = false
+}
+
+fn App.on_scan(mut a: App, msg: ScanMsg) {
+    match msg {
+        .Rescan => a.rescan()
+        .WakeWsl => if a.idle() {
+            a.scan.wake = true
+            a.act(.Scan(.Rescan))
+        }
+        .Unreadable => {
+            a.panel.cover = if a.panel.cover == .Unreadable { .None } else { .Unreadable }
+            if a.panel.cover == .Unreadable { a.disk.sort_unreadable() }
+        }
+        .ShowUnreadable(node) => a.outbox.jobs.push(.Desktop(.Reveal { path: a.disk.path(node) }))
+    }
+}
+
+/// The scan merged more data, or finished when not `reading`.
+pub fn App.scan_merged(mut a: App, reading: bool) {
+    if reading {
+        // Only marks the layout as old. The animation lays out again every so often.
+        a.scan.unshown += 0.0001
+        return
+    }
+    if a.reading() { a.activity = .Idle }
+    a.scan.unshown = 0.0
+    a.disk.finish()
+    if a.map.focus != 0 || a.list.filters.active() { a.refilter() } else { a.collect_results() }
+    a.lay_out(true)
+}
+
+/// Reads the folder again. Delete mode, the sort order and the update stay as they are.
+fn App.rescan(mut a: App) {
+    if !a.idle() { return }
+    a.activity = .Scanning
+    a.disk = Disk.new(a.disk.root.clone(), a.disk.now)
+    let stance: Stance = if a.three_d.is_open() { .Unfolded } else { .Flat }
+    a.three_d = ThreeD { enabled: a.three_d.enabled, stance, detail: a.three_d.detail, turn: a.three_d.turn }
+    a.looks.bars = [Bar {}; 27]
+    a.map = MapView {}
+    a.pointer = Pointer {}
+    a.choice = .Nothing
+    a.list = ItemList { order: a.list.order }
+    a.panel.note = ""
+    a.removal.cancel_confirmation()
+    a.scan.took = 0.0
+    a.outbox.jobs.push(.Scan)
+}

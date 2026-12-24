@@ -1,0 +1,85 @@
+/// The JSON report and the list of folders that could not be read.
+namespace shinku
+
+priv const QUOTED: str = "say \"hi\" \\ now"
+priv const BROKEN: str = "line\nfeed\t\u{1}"
+priv const WIDE: str = "Zoë 写真 🎞"
+
+/// Two folders that could not be read and one cleanup item with 7 bytes, all below the root.
+priv fn troubled_disk() -> Disk {
+    let disk = Disk.new("/x", 0)
+    let root = Batch.new()
+    root.add_child(1, std.bytes.of_str(QUOTED).view_of(), true, 0, 0)
+    root.add_child(2, std.bytes.of_str(BROKEN).view_of(), true, 0, 0)
+    root.add_child(3, std.bytes.of_str(WIDE).view_of(), true, 0, 90)
+    root.folders.push(ListedFolder { id: 0, changed: 0, markers: 0, children: Span { end: 3 } })
+    disk.merge(move root)
+    let inner = Batch.new()
+    inner.folders.push(ListedFolder { id: 1, changed: 0, markers: 0, denied: true })
+    inner.folders.push(ListedFolder { id: 2, changed: 0, markers: 0, denied: true })
+    inner.folders.push(ListedFolder { id: 3, small_bytes: 7, files: 1, changed: 90, markers: 0 })
+    disk.merge(move inner)
+    disk.add_item(Item { node: 3, kind: .Node, changed: 90 })
+    disk.measure(Filters {}, 0)
+    disk
+}
+
+priv fn troubled_app() -> App {
+    let a = App.new("/x", troubled_disk())
+    a.resize(900.0, 640.0)
+    a.scan_merged(false)
+    a
+}
+
+test "the JSON report is one line that reads back with the same names" {
+    provide { std.sys.Host } {
+        let disk = troubled_disk()
+        let text = json_report(mut disk, "/x", Space { total: 100, free: 40 }, 12)
+        assert !text.trim().contains("\n") && !text.contains("\t")
+        let report = std.json.decode<Report>(text)?
+        assert report.root == "/x" && report.files == 1 && report.bytes == 7 && report.scan_ms == 12
+        assert report.volume_total == 100 && report.volume_free == 40
+        assert report.categories[0].category == Kind.Node.label()
+        assert report.items.len() == 1
+        assert report.items[0].path == usual_path(disk.path(3)) && report.items[0].path.ends_with(WIDE)
+        assert report.items[0].bytes == 7 && report.items[0].touched == 90 && !report.items[0].worktree
+        // Sorted by path, so "line..." comes before "say...".
+        assert report.unreadable.len() == 2
+        assert report.unreadable[0] == usual_path(disk.path(2)) && report.unreadable[1] == usual_path(disk.path(1))
+    }
+}
+
+test "the unreadable list reveals a folder and stays until it is left" {
+    let a = troubled_app()
+    a.act(.Scan(.Unreadable))
+    assert a.panel.cover == .Unreadable && a.disk.unreadable[0] == 2 && a.disk.unreadable[1] == 1
+    a.act(.Scan(.ShowUnreadable(1)))
+    assert a.panel.cover == .Unreadable && a.outbox.jobs.len() == 1
+    match a.outbox.jobs[0] {
+        .Desktop(.Reveal { path }) => { assert path == a.disk.path(1) }
+        _ => { assert false }
+    }
+    a.act(.Back)
+    assert a.panel.cover != .Unreadable
+    a.act(.Scan(.Unreadable))
+    a.act(.Select(.Pick(3)))
+    assert a.panel.cover != .Unreadable && a.picked() == Option.Some(3u32)
+}
+
+test "the footer notice opens the list, and its rows reveal folders" {
+    let a = troubled_app()
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 40.0, y: 620.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 40.0, y: 620.0 }, draw, test_action)
+    assert a.panel.cover == .Unreadable && a.outbox.jobs.is_empty()
+    for step in 0..55u64 {
+        if !a.outbox.jobs.is_empty() { break }
+        let y = 200.0 + step.to_f32() * 8.0
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Down { x: 640.0, y }, draw, test_action)
+        scene.input_with(mut a, .Up { x: 640.0, y }, draw, test_action)
+    }
+    assert a.outbox.jobs.len() == 1 && a.outbox.jobs[0] is .Desktop(.Reveal { .. })
+}

@@ -1,0 +1,58 @@
+/// Paths and names between the form of Windows and that of the scan.
+namespace shinku
+
+/// From this many UTF-16 units on, a path is opened in the `\\?\` form. Without it Windows stops at
+/// `MAX_PATH` (260), and for folders a little before.
+priv const WIN_LONG: u64 = 248
+
+/// The full path for what the user named, with `/` separators.
+fn windows_root(path: str, cwd: str) -> str {
+    std.text.replace(std.path.normalize_in(.Windows, std.path.join_in(.Windows, cwd, path)), "\\", "/")
+}
+
+/// For the calls of Windows: backslashes, UTF-16 and a NUL at the end.
+priv fn win_wide(path: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(std.text.replace(path, "/", "\\")) }
+
+/// Like `win_wide`, for a full path that may be long. The `\\?\` form lifts the limit, but Windows
+/// takes it as it is, so it is only for paths without `.`, `..` or doubled separators.
+priv fn win_open_path(path: str) -> Vec<u16> {
+    let wide = win_wide(path)
+    // The NUL is one of the units.
+    if wide.len() <= WIN_LONG || path.starts_with("//?/") || path.starts_with("//./") { return move wide }
+    if path.starts_with("//") { win_wide("//?/UNC/${path[2..path.len()]}") } else { win_wide("//?/$path") }
+}
+
+/// Puts the UTF-16 name at `raw[from..to]` into `out` as UTF-8. False if it is not valid UTF-16,
+/// which NTFS allows. One buffer serves all names of a folder.
+priv fn win_name(raw: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let at = from
+    while at + 2 <= to {
+        let c = std.bytes.load_u16_le(raw, at).to_u32()
+        at += 2
+        if c >= 0xD800 && c < 0xE000 {
+            // A high surrogate and a low one, or nothing.
+            if c >= 0xDC00 || at + 2 > to { return false }
+            let low = std.bytes.load_u16_le(raw, at).to_u32()
+            at += 2
+            if low < 0xDC00 || low >= 0xE000 { return false }
+            c = 0x1_0000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+        }
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+        } else if c < 0x800 {
+            out.push_byte((0xC0 | (c >> 6)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        } else if c < 0x1_0000 {
+            out.push_byte((0xE0 | (c >> 12)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        }
+    }
+    true
+}

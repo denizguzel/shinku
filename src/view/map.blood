@@ -1,0 +1,89 @@
+/// Paints the map. All of it is paint on one node, so thousands of cells cost no layout.
+namespace shinku
+
+priv fn map(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let full = ui.Rect.new(0.0, 0.0, w, h)
+    let folded = a.three_d.spread > 0.0 && !a.three_d.layers.is_empty()
+    if a.map.cells.is_empty() && !a.reading() && !folded { empty_note(a, mut v, w, h); return }
+    if folded {
+        // The flat map fades out while the 3D view unfolds from it.
+        let blend = std.num.clamp(4.0 * a.three_d.ease(), 0.0, 1.0)
+        if blend > 0.0 { cutaway(a, mut v, full) }
+        if blend < 1.0 { sheet(a, mut v, "now", a.map.cells, full, full, full, 1.0 - blend) }
+    } else if a.map.zoom.progress >= 1.0 {
+        sheet(a, mut v, "now", a.map.cells, full, full, full, 1.0)
+    } else {
+        zooming(a, mut v, full)
+    }
+}
+
+priv fn empty_note(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let text = if a.map.matches_only { "Nothing here matches. Reset the filters or go up a folder." }
+        else if a.disk.bytes(a.map.focus) == 0 { "Nothing to show" }
+        else { "${size_text(a.disk.bytes(a.map.focus))} in small files" }
+    let font = ui.Font.sized(15.0, ui.FACE_MEDIUM)
+    let wide = v.measure_text(text, font)
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new((w - wide) * 0.5, h * 0.5, w, 24.0), color: ink(BONE, 0.76), font })
+}
+
+/// The map of the outer folder grows around the inner one, which fades in at its place.
+priv fn zooming(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
+    // A fast start and a long soft landing.
+    let left = 1.0 - a.map.zoom.progress
+    let p = 1.0 - left * left * left * left
+    let depth = if a.map.zoom.inward { p } else { 1.0 - p }
+    let frame = between(a.map.zoom.anchor, full, depth)
+    let outer: view Vec<Cell> = if a.map.zoom.inward { a.map.zoom.previous } else { a.map.cells }
+    let inner: view Vec<Cell> = if a.map.zoom.inward { a.map.cells } else { a.map.zoom.previous }
+    sheet(a, mut v, "outer", outer, a.map.zoom.anchor, frame, full, (1.0 - depth) * (1.0 - depth))
+    sheet(a, mut v, "inner", inner, full, frame, full, std.num.min(1.0, 1.6 * depth))
+}
+
+/// One map on a layer of its own, so that its labels stay with it.
+priv fn sheet(a: App, mut v: ui.View<Msg>, id: str, cs: Vec<Cell>, from: ui.Rect, to: ui.Rect, full: ui.Rect, alpha: f32) {
+    v.stack(id, ui.Box { h: .Fill }) { mut v => paint_cells(a, mut v, cs, from, to, full, alpha) }
+}
+
+priv fn on_map(r: ui.Rect, full: ui.Rect) -> bool {
+    r.w >= 0.5 && r.h >= 0.5 && r.x < full.w && r.x + r.w > 0.0 && r.y < full.h && r.y + r.h > 0.0
+}
+
+/// Draws a list of cells, mapped as `from` maps onto `to`. The passes go over the whole list one after
+/// the other, so that halos lie over all cells and labels over the halos.
+priv fn paint_cells(a: App, mut v: ui.View<Msg>, cs: Vec<Cell>, from: ui.Rect, to: ui.Rect, full: ui.Rect, alpha: f32) {
+    let mac = std.os.target_os() == 1
+    for c in cs {
+        let k = alpha * c.opacity
+        let r = carry(c.place.drawn, from, to)
+        if k < 0.01 || !on_map(r, full) { continue }
+        let picked = a.picked() == Option.Some(c.node)
+        if mac {
+            let hot = a.pointer.over == Option.Some(c.outer) && c.node != REST
+            let _ = v.paint_rect(fill_mark(c, r, k, hot, picked, a.looks.time))
+        } else { flat_cell(mut v, c, r, k, a.pointer.over == Option.Some(c.outer) || picked) }
+    }
+    if mac {
+        // A red glow around the large cells that hold something.
+        for c in cs {
+            if c.group || c.liquid.level < 0.12 || c.place.drawn.w * c.place.drawn.h < 700.0 { continue }
+            let r = carry(c.place.drawn, from, to)
+            if !on_map(r, full) { continue }
+            let size = std.num.min(1.0, std.num.min(r.w, r.h) / 90.0)
+            let strength = alpha * c.opacity * (0.25 + 0.75 * std.num.min(c.liquid.level, 1.0)) * (0.30 + 0.70 * size)
+            let _ = v.paint_rect(halo_mark(r, strength, false))
+        }
+        for c in cs {
+            if a.picked() != Option.Some(c.node) { continue }
+            let r = carry(c.place.drawn, from, to)
+            if on_map(r, full) { let _ = v.paint_rect(halo_mark(r, alpha * 0.6, true)) }
+        }
+    }
+    for c in cs {
+        // Whether a cell gets a label depends on its size on its own map, not on the zoomed one.
+        if c.group && !c.titled || !c.group && (c.place.drawn.w < 46.0 || c.place.drawn.h < 22.0) { continue }
+        // A label on a cell that still travels far would only flicker.
+        let still = std.num.clamp(1.3 - 14.0 * c.distance_to_rest(), 0.0, 1.0)
+        let r = carry(c.place.drawn, from, to)
+        if still > 0.02 && r.w > 40.0 && on_map(r, full) { label(a, mut v, c, r, alpha * c.opacity * still) }
+    }
+}

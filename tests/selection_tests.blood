@@ -1,0 +1,264 @@
+/// Removing several folders: a selection, its review, and one result for each.
+namespace shinku
+
+/// Selecting three folders in this order and asking to see them.
+priv fn review_three(mut a: App) {
+    for node in [GAMMA, ALPHA, BETA] { a.act(.Select(.Toggle(node))) }
+    a.act(.Select(.Review))
+}
+
+priv fn bytes_of(a: App, nodes: Vec<u32>) -> u64 {
+    let sum = 0u64
+    for i in 0..nodes.len() { sum += a.disk.bytes(nodes[i]) }
+    sum
+}
+
+priv fn same_nodes(x: Vec<u32>, y: Vec<u32>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i] != y[i] { return false } }
+    true
+}
+
+/// What the selection should be, kept beside the app while messages go to both.
+priv struct Model {
+    nodes: Vec<u32> = []
+    review: bool = false
+    picked: bool = false
+    /// Folder `work` is shown, so only what is in it is listed and can be selected.
+    inside: bool = false
+    started: bool = false
+}
+
+priv const MESSAGES: u64 = 16
+
+priv fn nth_message(step_at: u64) -> Msg {
+    match step_at {
+        0 => .Select(.Toggle(ALPHA))
+        1 => .Select(.Toggle(BETA))
+        2 => .Select(.Toggle(GAMMA))
+        3 => .Select(.Toggle(WORK))
+        4 => .Select(.Toggle(BINNED))
+        5 => .Select(.Review)
+        6 => .Removal(.RemoveSelected)
+        7 => .Select(.Clear)
+        8 => .Back
+        9 => .List(.Sort)
+        10 => .List(.Page(true))
+        11 => .Map(.Hover { x: 3.0, y: 3.0 })
+        12 => .Map(.Go(WORK))
+        13 => .List(.Reset)
+        14 => .Select(.Pick(ALPHA))
+        _ => .Map(.Leave)
+    }
+}
+
+priv fn follow(mut m: Model, step_at: u64) {
+    if m.started { return }
+    match step_at {
+        0 | 1 | 2 => {
+            if m.picked || m.inside && step_at == 2 { return }
+            let node = if step_at == 0 { ALPHA } else if step_at == 1 { BETA } else { GAMMA }
+            let next: Vec<u32> = []
+            let had = false
+            for i in 0..m.nodes.len() {
+                if m.nodes[i] == node { had = true } else { next.push(m.nodes[i]) }
+            }
+            if !had { next.push(node) }
+            m.nodes = move next
+            m.review = false
+        }
+        5 => m.review = !m.nodes.is_empty()
+        6 => m.started = m.review && !m.nodes.is_empty()
+        7 => {
+            m.nodes = []
+            m.review = false
+        }
+        8 => {
+            // One step back: out of the review, then out of the selection, then out of the pick.
+            if m.review { m.review = false } else if !m.nodes.is_empty() { m.nodes = [] } else if m.picked { m.picked = false } else { m.inside = false }
+        }
+        12 | 13 | 14 => {
+            m.nodes = []
+            m.review = false
+            if step_at == 14 { m.picked = true }
+            if step_at == 13 { m.picked = false }
+            if step_at == 12 {
+                m.inside = true
+                m.picked = false
+            }
+        }
+        _ => {}
+    }
+}
+
+test "through any run of messages only a reviewed selection starts, and exactly that one" {
+    let started = 0u64
+    for seed in 1..201u64 {
+        let a = tree_app(.Bin)
+        let m = Model {}
+        let state = seed
+        for step in 0..60u64 {
+            state = (state * 48271) % 2147483647
+            let pick = (state >> 7) % (MESSAGES + 6)
+            // Toggling and reviewing come up more often, so that runs get far.
+            let step_at = if pick < MESSAGES { pick } else if pick < MESSAGES + 3 { pick - MESSAGES } else { 5 + (pick % 2) }
+            a.act(nth_message(step_at))
+            follow(mut m, step_at)
+            assert same_nodes(a.selected(), m.nodes)
+            assert a.reviewing() == m.review
+            assert a.picked().is_some() == m.picked || m.started
+            assert (a.map.focus == WORK) == m.inside
+            assert !a.idle() == m.started
+            assert remove_jobs(a) == (if m.started { m.nodes.len() } else { 0 })
+            assert a.selected_bytes() == bytes_of(a, m.nodes)
+        }
+        if m.started { started += 1 }
+    }
+    assert started > 20
+}
+
+test "the jobs are the reviewed folders, in the order of selection" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        let a = tree_app(mode)
+        review_three(mut a)
+        a.act(.Removal(.RemoveSelected))
+        if mode == .Forever {
+            assert confirmation_pending(a) && a.outbox.jobs.is_empty()
+            a.act(.Removal(.RemoveSelected))
+            assert a.outbox.jobs.is_empty()
+            let_time_pass(mut a)
+            a.act(.Removal(.RemoveSelected))
+        }
+        assert !a.idle() && a.removals_left() == 3 && a.outbox.jobs.len() == 3
+        let order: Vec<u32> = []
+        for i in 0..3u64 {
+            if a.outbox.jobs[i] is .Remove { node, path, identity, forever } {
+                assert path == a.disk.path(node) && identity.ino == 100 + node.to_u64() && forever == (mode == .Forever)
+                order.push(node)
+            }
+        }
+        assert same_nodes(order, [GAMMA, ALPHA, BETA])
+    }
+}
+
+test "a new scope or filter drops the selection, reviewed or not" {
+    let changes: Vec<Msg> = [
+        .Map(.Go(WORK)), .Map(.Go(0)), .List(.Category(.Node)), .List(.Age(2)), .List(.Size(1)), .List(.Search("alp")), .List(.Reset), .List(.AppGroup("x")), .List(.MatchesOnly(true)), .List(.Worktrees(true))
+        .ThreeD(.Show(true)), .Scan(.Rescan), .Select(.Pick(ALPHA))
+    ]
+    for reviewed in [false, true] {
+        for i in 0..changes.len() {
+            let a = tree_app(.Bin)
+            a.three_d.enabled = true
+            review_three(mut a)
+            if !reviewed { a.act(.Back) }
+            assert a.selected().len() == 3 && a.reviewing() == reviewed
+            a.act(changes[i].clone())
+            assert a.selected().is_empty() && !a.reviewing() && a.selected_bytes() == 0
+            a.act(.Removal(.RemoveSelected))
+            assert remove_jobs(a) == 0
+        }
+    }
+}
+
+priv const STALE: u64 = 4
+
+/// Makes one reviewed folder one that may not be removed any more, without telling the selection.
+priv fn spoil(mut a: App, how: u64) {
+    match how {
+        0 => a.disk.remove(ALPHA)
+        1 => a.removal.home = a.disk.path(ALPHA)
+        2 => a.removal.own = "${a.disk.path(BETA)}/shinku"
+        _ => a.removal.mode = .Off
+    }
+}
+
+test "a selection with a stale entry queues nothing at all" {
+    for how in 0..STALE {
+        let a = tree_app(.Bin)
+        review_three(mut a)
+        spoil(mut a, how)
+        a.act(.Removal(.RemoveSelected))
+        assert a.outbox.jobs.is_empty() && a.idle() && a.selected().is_empty() && a.panel.note != ""
+    }
+}
+
+test "nothing starts while the disk is read or another action runs" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for blocker in 0..3u64 {
+            let a = tree_app(mode)
+            review_three(mut a)
+            a.activity = if blocker == 0 { .Scanning } else if blocker == 1 { .Checking(WORK) } else { .Removing(WORK) }
+            a.act(.Removal(.RemoveSelected))
+            let_time_pass(mut a)
+            a.act(.Removal(.RemoveSelected))
+            assert a.outbox.jobs.is_empty() && a.removals_left() == 0 && !confirmation_pending(a)
+            a.act(.Select(.Clear))
+            a.act(.Select(.Toggle(ALPHA)))
+            assert a.selected().is_empty()
+        }
+    }
+}
+
+priv fn index_of(node: u32) -> u64 { if node == GAMMA { 0 } else if node == ALPHA { 1 } else { 2 } }
+
+test "every mix of successes and failures ends with the right folders, totals and note" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for mask in 0..8u64 {
+            for backwards in [false, true] {
+                let a = tree_app(mode)
+                let (all, free) = (a.disk.bytes(0), a.context.volume.free)
+                review_three(mut a)
+                a.act(.Removal(.RemoveSelected))
+                let_time_pass(mut a)
+                if mode == .Forever { a.act(.Removal(.RemoveSelected)) }
+                assert a.removals_left() == 3
+                let order: Vec<u32> = [GAMMA, ALPHA, BETA]
+                let (moved, failures) = (0u64, 0u64)
+                let last = ""
+                for step in 0..3u64 {
+                    let node = order[if backwards { 2 - step } else { step }]
+                    let failed = (mask >> index_of(node)) & 1 == 1
+                    let size = a.disk.bytes(node)
+                    let problem = if failed { "locked $node" } else { "" }
+                    if failed {
+                        failures += 1
+                        last = problem.clone()
+                    } else {
+                        moved += size
+                    }
+                    a.take(.Removed { node, problem: move problem })
+                    assert a.removals_left() == 2 - step && !a.idle() == (step < 2)
+                }
+                assert a.disk.bytes(0) == all - moved && a.removal.removed_bytes == moved
+                assert a.context.volume.free == free + (if mode == .Forever { moved } else { 0 })
+                for i in 0..3u64 {
+                    let node = order[i]
+                    assert a.disk.can_remove(node) == ((mask >> i) & 1 == 1)
+                }
+                assert a.selected().is_empty() && !confirmation_pending(a)
+                assert a.panel.note.contains(size_text(moved)) && a.panel.note.contains(if mode == .Forever { "deleted" } else { bin_name() })
+                assert a.panel.note.contains("failed") == (failures > 0)
+                if failures > 0 { assert a.panel.note.contains("$failures failed") && a.panel.note.contains(last) }
+            }
+        }
+    }
+}
+
+test "while removals run, nothing else is listened to" {
+    let changes = changes_elsewhere()
+    let messages: Vec<Msg> = [.List(.Sort), .List(.Page(true)), .Back]
+    for i in 0..changes.len() { messages.push(changes[i].msg.clone()) }
+    messages.push(.Select(.Clear))
+    messages.push(.Select(.Review))
+    messages.push(.Removal(.RemoveSelected))
+    messages.push(.Removal(.Remove))
+    messages.push(.Select(.Toggle(ALPHA)))
+    let a = tree_app(.Bin)
+    review_three(mut a)
+    a.act(.Removal(.RemoveSelected))
+    for i in 0..messages.len() {
+        a.act(messages[i].clone())
+        assert a.outbox.jobs.len() == 3 && a.removals_left() == 3 && a.selected().len() == 3 && a.map.focus == 0 && a.picked().is_none()
+    }
+}

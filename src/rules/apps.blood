@@ -1,0 +1,98 @@
+/// Names the app that a folder belongs to, so the caches of one app can be shown together.
+namespace shinku
+
+pub fn Disk.app_of(d: Disk, it: Item) -> str {
+    if it.rule != NO_RULE && d.rules.all[it.rule.to_u64()].app != "" { return d.rules.all[it.rule.to_u64()].app.clone() }
+    app_name(d.path(it.node))
+}
+
+/// What brings the folder back.
+pub fn Disk.remedy(d: Disk, it: Item) -> str {
+    if it.rule != NO_RULE && d.rules.all[it.rule.to_u64()].note != "" { d.rules.all[it.rule.to_u64()].note.clone() } else { it.kind.remedy() }
+}
+
+/// The app named by `path`, from the folder where apps keep their data or `.cache`. Empty when the
+/// path does not say. Only the first such folder counts: what an app keeps below it is the app's.
+fn app_name(path: str) -> str {
+    let parts = path.split("/")
+    let lower: Vec<str> = []
+    for part in parts { lower.push(std.text.ascii_lower_str(part)) }
+    for i in 0..parts.len() {
+        let next = if i + 1 < parts.len() { lower[i + 1].clone() } else { "" }
+        let at = match lower[i] {
+            "appdata" if next == "local" || next == "roaming" || next == "locallow" => i + 2
+            "library" if next == "caches" || next == "application support" => i + 2
+            ".var" if next == "app" => i + 2
+            "programdata" | "program files" | "program files (x86)" | ".cache" | ".config" => i + 1
+            _ => continue
+        }
+        // Folders that hold many apps, or many products of one maker, are not the app.
+        while at + 1 < parts.len() && holds_apps(lower[at]) { at += 1 }
+        if at >= parts.len() || lower[at] == "temp" || vague(parts[at]) { return "" }
+        // A Store app is in `Packages`, as `Maker.Name_publisher`.
+        if at > 0 && lower[at - 1] == "packages" {
+            if lower[at].starts_with("windows") || lower[at].starts_with("microsoftwindows") { return "Windows" }
+            let id = parts[at].split("_")[0].split(".")
+            return friendly(id[id.len() - 1])
+        }
+        // A Flatpak app is named like org.mozilla.firefox.
+        if at > 1 && lower[at - 1] == "app" && lower[at - 2] == ".var" {
+            let id = parts[at].split(".")
+            return friendly(id[id.len() - 1])
+        }
+        return friendly(parts[at])
+    }
+    ""
+}
+
+priv fn holds_apps(lower: str) -> bool {
+    match lower {
+        "programs" | "packages" | "google" | "microsoft" | "bravesoftware" | "mozilla" | "adobe" | "jetbrains" | "opera software" => true
+        _ => false
+    }
+}
+
+/// The app for a folder name: a few are spelled out, the others only get a capital. That also joins
+/// spellings like `discord` and `Discord`.
+priv fn friendly(folder: str) -> str {
+    let name = folder.trim().clone()
+    if name.starts_with("@") { return friendly(name[1..name.len()]) }
+    if name.ends_with("-updater") { return friendly(name[0..name.len() - 8]) }
+    match std.text.ascii_lower_str(name) {
+        "code" => "VS Code"
+        "epicgameslauncher" | "epic" | "com.epicgames.eglv2" => "Epic Games"
+        "ai.opencode.desktop" | "opencodedesktop" => "Opencode"
+        "youtube-music" => "YouTube Music"
+        "brave-browser" | "com.brave.browser" => "Brave"
+        "google-chrome" | "chrome" => "Chrome"
+        "microsoft-edge" | "microsoft edge" | "msedge" | "com.microsoft.edgemac" => "Edge"
+        "opera stable" | "opera gx stable" | "opera" => "Opera"
+        "librewolf" => "LibreWolf"
+        "com.microsoft.vscode" => "VS Code"
+        "code - insiders" => "VS Code Insiders"
+        "vscodium" => "VSCodium"
+        "androidstudio" => "Android Studio"
+        "battle.net" => "Battle.net"
+        "gog.com" => "GOG Galaxy"
+        "ubisoft game launcher" => "Ubisoft Connect"
+        "nvidia" => "NVIDIA"
+        "com.spotify.client" | "spotifymusic" => "Spotify"
+        "com.hnc.discord" => "Discord"
+        "com.tinyspeck.slackmacgap" => "Slack"
+        "msteams" => "Teams"
+        "claude-3p" | "claude-data" => "Claude"
+        "claude-cli-nodejs" => "Claude Code"
+        "nvidia corporation" => "NVIDIA"
+        "ms-playwright" => "Playwright"
+        "npm-cache" => "npm"
+        _ => {
+            // Mac apps are named like com.readdle.Spark.
+            let parts = name.split(".")
+            if parts.len() > 2 && (parts[0] == "com" || parts[0] == "org" || parts[0] == "net" || parts[0] == "io" || parts[0] == "co") { return friendly(parts[parts.len() - 1]) }
+            if name.is_empty() || name.byte(0) < 'a' || name.byte(0) > 'z' { return name.clone() }
+            let out = std.text.ascii_upper_str(name[0..1].clone())
+            out.push(name[1..name.len()])
+            move out
+        }
+    }
+}

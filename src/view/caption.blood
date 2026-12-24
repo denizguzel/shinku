@@ -1,0 +1,22 @@
+/// The buttons at the top right of a window on Windows.
+namespace shinku
+
+/// The buttons at the top of the panel. `src/window/title.c` answers their clicks and draws the glyphs.
+fn caption_buttons(mut v: ui.View<Msg>) {
+    v.row("caption", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(CAP_H) }) { mut v =>
+        v.space()
+        for i in 0..3u32 {
+            let close = i == 2
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(if close { 0xc42b1c } else { LIFTED }, 1.0)) })
+            v.row("button$i", ui.Box { w: .Fixed(CAP_W), h: .Fixed(CAP_H), align: .Center, style }) { mut v =>
+                // Only for the hover style; Windows never lets the click get here.
+                v.on_click(.Map(.Leave))
+                if ui.ExternalSlot.new(i + 1) is .Some(slot) {
+                    v.space()
+                    v.image("glyph", ui.Size { w: 10.0, h: 10.0 }, ui.ImageId.external(slot))
+                    v.space()
+                }
+            }
+        }
+    }
+}

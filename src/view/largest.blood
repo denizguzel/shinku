@@ -1,0 +1,35 @@
+/// The largest files, which the 3D view can trace through its layers.
+namespace shinku
+
+priv fn largest_files_list(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.row("trace-head", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .Center }) { mut v =>
+        say(mut v, "title", if a.three_d.large { "Files ≥ 1 GB" } else { "Largest files" }, 13.0, ui.FACE_SEMIBOLD, 0.94)
+        v.space()
+        small_button(mut v, "folders", "Review folders", 110.0, 24.0, false, .ThreeD(.SwapList))
+    }
+    let count = std.num.min(a.page_size(), a.three_d.files.len())
+    if count == 0 {
+        say(mut v, "no-files", if a.three_d.large { "No file reaches 1 GB" } else { "Files below 1 MB are summed up" }, 12.0, ui.FACE_MEDIUM, 0.7)
+    }
+    for i in 0..count { file_row(a, mut v, w, i) }
+    if a.three_d.traced() != NONE { small_button(mut v, "inspect", "Look at this file", w, 27.0, false, .ThreeD(.PickTraced)) }
+}
+
+/// One file, underlined by its size beside the largest one.
+priv fn file_row(a: App, mut v: ui.View<Msg>, w: f32, i: u64) {
+    let node = a.three_d.files[i]
+    let traced = a.three_d.traced() == node
+    let bytes = a.disk.bytes(node)
+    let share = (bytes.to_f64() / std.num.max(a.disk.bytes(a.three_d.files[0]), 1).to_f64()).to_f32()
+    let style = v.style(ui.Style { radius: 5.0, bg: .Some(ink(if traced { DEEP } else { SOLID }, 0.85)), hover_bg: .Some(ink(LIFTED, 1.0)) })
+    v.stack("file$node", ui.Box { w: .Fixed(w), h: .Fixed(35.0), style }) { mut v =>
+        v.on_click(.ThreeD(.Trace(node)))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(7.0, 31.0, (w - 14.0) * share, 2.0), fill: ink(if traced { 0xff4654 } else { 0x915b62 }, 1.0) })
+        v.row("words", ui.Box { w: .Fixed(w), align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
+            let name = fit(mut v, a.disk.name(node), w - 99.0, ui.Font.sized(13.0, ui.FACE_MEDIUM), .Middle)
+            say(mut v, "name", name, 13.0, ui.FACE_MEDIUM, 0.96)
+            v.space()
+            say(mut v, "size", size_text(bytes), 12.0, ui.FACE_MEDIUM, 0.86)
+        }
+    }
+}

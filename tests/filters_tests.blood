@@ -1,0 +1,120 @@
+/// The age, size, category, app and text filters, and what the list does with their matches.
+namespace shinku
+
+test "the age filter hides what changed lately" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-age")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        for project in ["stale", "active"] {
+            put("$root/$project/node_modules/dep/main.js")?
+            std.sys.write_text("$root/$project/package.json", "{}")?
+        }
+        let date = "202302030000"
+        let files: Vec<str> = ["-t", date.clone(), "$root/stale/package.json", "$root/stale/node_modules/dep/main.js"]
+        assert run_tool("touch", files) == ""
+        // The files are old but the folders around them were just made.
+        let d = read_disk(root)
+        d.measure(Filters { age: 4 }, 0)
+        assert d.reclaimable(0) == 0
+        let folders: Vec<str> = ["-t", date.clone(), "$root/stale", "$root/stale/node_modules", "$root/stale/node_modules/dep"]
+        assert run_tool("touch", folders) == ""
+        let d = read_disk(root)
+        let all = d.reclaimable(0)
+        assert d.items.len() == 2 && all >= 2 * FILE
+        d.measure(Filters { age: 4 }, 0)
+        assert d.reclaimable(0) > 0 && d.reclaimable(0) < all && d.kind_totals[Kind.Node.ix()].count == 1
+        for it in d.items { assert (d.reclaimable(it.node) > 0) == (title(d, it) == "stale") }
+    }
+}
+
+test "the search field narrows the map and Reset brings it back" {
+    let a = with_item(.Node)
+    a.resize(900.0, 640.0)
+    let page = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let shell = ui.Window.headless(.Dark)
+    let _ = page.step_with(a, mut shell, ui.OutlineText {}, draw)
+    page.input_with(mut a, .Down { x: 90.0, y: 62.0 }, draw, test_action)
+    page.input_with(mut a, .Up { x: 90.0, y: 62.0 }, draw, test_action)
+    let _ = page.step_with(a, mut shell, ui.OutlineText {}, draw)
+    page.input_with(mut a, .Commit { text: "NODE" }, draw, test_action)
+    assert a.list.filters.query == "NODE" && a.list.results.len() == 1 && a.map.matches_only
+    a.act(.List(.Search("no such folder")))
+    assert a.list.results.is_empty() && a.map.cells.is_empty()
+    a.act(.List(.Reset))
+    assert a.list.filters.query == "" && !a.map.matches_only && a.map.cells.len() == 1
+}
+
+test "size, age, category and text narrow the same list that the map and the pages use" {
+    let a = project_folders()
+    assert a.list.results.len() == 5 && a.disk.items[a.list.results[0].to_u64()].node == 6
+    assert a.page_size() == 3
+    a.act(.List(.Page(false)))
+    assert a.list.page == 0
+    a.act(.List(.Page(true)))
+    a.act(.List(.Page(true)))
+    assert a.list.page == 1
+    a.act(.List(.Sort))
+    assert a.list.page == 0 && a.disk.items[a.list.results[0].to_u64()].node == 2
+    a.act(.List(.Sort))
+    assert a.disk.items[a.list.results[0].to_u64()].node == 6
+
+    // Folders 3 to 6 are at least 10 MB, and 2 to 3 are untouched for half a year.
+    a.act(.List(.Size(1)))
+    assert a.list.results.len() == 4 && a.reclaimable() == 70_000_000
+    a.act(.List(.Age(3)))
+    assert a.list.results.len() == 1 && a.reclaimable() == 10_000_000
+    a.act(.List(.Age(2)))
+    assert a.list.results.len() == 3 && a.reclaimable() == 45_000_000
+    a.act(.List(.Category(.Node)))
+    assert a.list.results.len() == 2 && a.reclaimable() == 30_000_000 && a.map.matches_only
+    // Other categories keep their totals, so that they can be added.
+    assert a.disk.kind_totals[Kind.Rust.ix()].bytes == 15_000_000
+    a.act(.List(.Category(.Rust)))
+    assert a.list.results.len() == 3 && a.reclaimable() == 45_000_000
+
+    a.act(.List(.Search("  F1/Project4   rust ")))
+    assert a.list.results.len() == 1 && a.reclaimable() == 15_000_000
+    for cell in a.map.cells { assert cell.node == 1 || cell.node == 4 }
+    a.act(.List(.MatchesOnly(false)))
+    assert a.disk.bytes(0) == 275_000_000 && a.reclaimable() == 15_000_000
+    a.act(.Select(.Pick(4)))
+    a.act(.Map(.Locate))
+    assert a.map.focus == 1 && a.picked() == Option.Some(4u32)
+    a.act(.Back)
+    a.act(.Back)
+    assert a.map.focus == 0 && a.picked().is_none()
+}
+
+test "the list shows between three and seven rows" {
+    let a = project_folders()
+    for (height, rows) in [(400.0f32, 3u64), (640.0, 3), (720.0, 5), (792.0, 7), (2000.0, 7)] {
+        a.window.h = height
+        assert a.page_size() == rows
+    }
+}
+
+test "only what lies below the folder on the map counts" {
+    let a = project_folders()
+    a.disk.measure(Filters {}, 3)
+    assert a.disk.reclaimable(0) == 10_000_000 && a.disk.kind_totals[Kind.Node.ix()].count == 1
+    assert a.disk.item_at(2) is .Some(ix) && !a.disk.items[ix].matched
+    assert !Filters {}.active() && Filters { age: 1 }.active() && Filters { size: 1 }.active()
+    assert Filters { categories: 1 }.active() && Filters { query: "a" }.active() && Filters { worktrees: true }.active()
+}
+
+test "a worktree inside another one is counted with it, not again" {
+    let tree = Disk.new("/x", 1)
+    tree.merge(one(0, 1, 0))
+    let outer = one(1, 2, 3_000_000)
+    outer.folders[0] = ListedFolder { markers: GIT | LINKED, ..outer.folders[0] }
+    tree.merge(move outer)
+    let inner = one(2, NONE, 2_000_000)
+    inner.folders[0] = ListedFolder { markers: GIT | LINKED, ..inner.folders[0] }
+    tree.merge(move inner)
+    tree.finish()
+    assert tree.items.len() == 2 && tree.reclaimable(0) == 0 && tree.item_at(1).is_none()
+    tree.measure(Filters { worktrees: true }, 0)
+    assert tree.reclaimable(0) == 5_000_000 && tree.kind_totals[Kind.Tree.ix()].count == 1
+    assert tree.item_at(1).is_some() && tree.item_at(2).is_none()
+}

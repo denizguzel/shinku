@@ -1,0 +1,53 @@
+/// What the buttons of the 3D view do. None of them starts a removal.
+namespace shinku
+
+fn App.on_three_d(mut a: App, msg: ThreeDMsg) {
+    match msg {
+        .Show(on) => a.show_layers(on)
+        .Replay => a.replay_layers()
+        .Pause => a.three_d.paused = !a.three_d.paused
+        .Detail => a.three_d.detail = !a.three_d.detail
+        .Large => {
+            a.three_d.large = !a.three_d.large
+            a.refresh_layers()
+        }
+        .Trace(node) => a.trace_file(node)
+        .PickTraced => a.pick_traced()
+        .SwapList => a.panel.folders_in_3d = !a.panel.folders_in_3d
+    }
+}
+
+/// Picks the traced file, so that the panel shows where it is.
+priv fn App.pick_traced(mut a: App) {
+    let node = a.three_d.traced()
+    if node == NONE { return }
+    a.choice = .Folder(node)
+    a.panel.note = ""
+}
+
+priv fn App.show_layers(mut a: App, on: bool) {
+    let want: Stance = if on { .Unfolded } else { .Flat }
+    if !a.three_d.enabled || a.three_d.stance == want { return }
+    a.three_d.stance = want
+    if a.three_d.trace == .Overview { a.three_d.trace = .Unset }
+    a.three_d.drag = .None
+    a.pointer = Pointer {}
+    if on { a.refresh_layers() }
+}
+
+/// Folds the layers and lets them unfold again, along the path to a file.
+priv fn App.replay_layers(mut a: App) {
+    if a.three_d.trace == .Overview {
+        a.three_d.trace = .Unset
+        a.refresh_layers()
+    }
+    a.three_d.stance = .Replaying
+    a.three_d.paused = false
+}
+
+priv fn App.trace_file(mut a: App, node: u32) {
+    if !a.three_d.files.contains(node) { return }
+    a.three_d.trace = .File(node)
+    a.three_d.clock = 0.0
+    a.restack()
+}

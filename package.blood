@@ -1,0 +1,17 @@
+Package {
+    name: "shinku"
+    entry: "shinku.main"
+    ffi: Ffi {
+        symbols: ["blood_mac_register_material", "getattrlistbulk", "statfs", "GetFileAttributesW", "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "GetCompressedFileSizeW", "GetLastError", "GetDiskFreeSpaceExW", "GetActiveWindow", "GetModuleHandleW", "GetSystemMetrics", "LoadImageW", "SendMessageW", "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "RtlMoveMemory", "shinku_title_install", "shinku_title_hit", "shinku_title_turn", "shinku_remove", "shinku_protected"]
+        windows: Link {
+            c_sources: ["src/window/title.c", "src/system/remove.c", "src/system/protect.c", "src/system/recycle.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+        }
+    }
+    toolchain: "0.0.22"
+    deps: [
+        // Shinku draws with shaders of its own. No UI release can do that yet, so a later commit is pinned.
+        Dep { name: "ui", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/ui/tokens" } }
+    ]
+}

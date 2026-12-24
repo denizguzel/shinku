@@ -1,0 +1,144 @@
+/// The categories of what can go, or the apps of one category, as rows filled by their size.
+namespace shinku
+
+priv const SHARE_H: f32 = 29.0
+/// Row height and the gap below it.
+priv const SHARE_PITCH: f32 = 33.0
+
+priv fn category_section(a: App, mut v: ui.View<Msg>, w: f32) {
+    let apps = a.list.filters.app_kind()
+    category_head(a, mut v, w, apps)
+    if apps.is_some() {
+        v.scroll("apps", ui.Box { w: .Fixed(w), h: .Fill }) { mut v => app_rows(a, mut v, w) }
+        gap(mut v, "appsGap", 8.0)
+        return
+    }
+    let count = listed_kinds(a).len()
+    let fit_rows = room_for_rows(a)
+    if count <= fit_rows {
+        category_rows(a, mut v, w)
+        return
+    }
+    v.scroll("categories", ui.Box { w: .Fixed(w), h: .Fixed(fit_rows.to_f32() * SHARE_PITCH - 4.0) }) { mut v => category_rows(a, mut v, w) }
+    gap(mut v, "moreGap", 6.0)
+    say(mut v, "more", "$count categories · scroll for more", 11.5, ui.FACE_REGULAR, 0.64)
+}
+
+/// How many rows fit between the filters above and what sits at the bottom.
+priv fn room_for_rows(a: App) -> u64 {
+    let above: f32 = if a.three_d.is_open() { 465.0 } else { 431.0 }
+    let below: f32 = if a.picked().is_some() { 210.0 } else { 38.0 + 36.0 * a.page_size().to_f32() }
+    std.num.max(1.0, (a.window.h - above - below) / SHARE_PITCH).to_u64()
+}
+
+priv fn category_head(a: App, mut v: ui.View<Msg>, w: f32, apps: Option<Kind>) {
+    v.row("filters", ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center }) { mut v =>
+        let heading = if apps is .Some(k) { "${k.label()} by app" } else { "Categories" }
+        say(mut v, "title", heading, 12.0, ui.FACE_SEMIBOLD, 0.84)
+        v.space()
+        if apps is .Some(k) {
+            small_button(mut v, "all", "‹ Categories", 96.0, 22.0, false, .List(.Category(k)))
+        } else {
+            let picked: u64 = 0
+            for k in KINDS { if a.list.filters.selected(k) { picked += 1 } }
+            say(mut v, "hint", if picked == 0 { "Pick any number" } else { "$picked selected" }, 11.5, ui.FACE_MEDIUM, 0.6)
+        }
+    }
+}
+
+/// The categories that hold something or are selected, largest first.
+priv fn listed_kinds(a: App) -> Vec<Kind> {
+    let listed: Vec<Kind> = []
+    for k in KINDS { if a.disk.kind_totals[k.ix()].bytes > 0 || a.list.filters.selected(k) { listed.push(k) } }
+    listed.sort_by { (x: Kind, y: Kind) -> Ordering =>
+        let larger = a.disk.kind_totals[y.ix()].bytes.cmp(a.disk.kind_totals[x.ix()].bytes)
+        if larger == .Equal { x.ix().cmp(y.ix()) } else { larger }
+    }
+    listed
+}
+
+priv fn category_rows(a: App, mut v: ui.View<Msg>, w: f32) {
+    let kinds = listed_kinds(a)
+    if kinds.is_empty() {
+        if !a.reading() { nothing_here(mut v) }
+        return
+    }
+    let most = std.num.max(a.disk.kind_totals[kinds[0].ix()].bytes, 1)
+    v.col("rows", ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+        for k in kinds { kind_row(a, mut v, w, k, most) }
+    }
+}
+
+priv fn kind_row(a: App, mut v: ui.View<Msg>, w: f32, k: Kind, most: u64) {
+    let sum = a.disk.kind_totals[k.ix()]
+    let on = a.list.filters.selected(k)
+    let dim: f32 = if a.list.filters.categories != 0 && !on { 0.65 } else { 1.0 }
+    let style = share_style(mut v, on)
+    v.stack(k.label(), ui.Box { w: .Fixed(w), h: .Fixed(SHARE_H), style }) { mut v =>
+        v.on_click(.List(.Category(k)))
+        if a.three_d.enabled { let _ = v.paint_rect(category_mark(a.looks.bars[k.ix()], k, w, dim, a.looks.time)) }
+        else { share_bar(mut v, w, sum.bytes, most, dim) }
+        share_words(mut v, k.label(), sum, on, dim)
+    }
+    // The liquid in the row moves where the pointer passes.
+    if a.three_d.enabled {
+        v.on_input() { move e =>
+            match e.kind {
+                .Move => .Send(.List(.TouchCategory { kind: k, x: e.x / w }))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn app_rows(a: App, mut v: ui.View<Msg>, w: f32) {
+    if a.disk.app_totals.is_empty() {
+        nothing_here(mut v)
+        return
+    }
+    let most = std.num.max(a.disk.app_totals[0].tally.bytes, 1)
+    v.col("rows", ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+        for i in 0..a.disk.app_totals.len() { app_row(a, mut v, w, i, most) }
+    }
+}
+
+priv fn app_row(a: App, mut v: ui.View<Msg>, w: f32, i: u64, most: u64) {
+    let name = a.disk.app_totals[i].name.clone()
+    let sum = a.disk.app_totals[i].tally
+    let on = a.list.filters.app == Option.Some(name.clone())
+    let dim: f32 = if a.list.filters.app.is_some() && !on { 0.65 } else { 1.0 }
+    let style = share_style(mut v, on)
+    v.stack("app.$name", ui.Box { w: .Fixed(w), h: .Fixed(SHARE_H), style }) { mut v =>
+        v.on_click(.List(.AppGroup(name.clone())))
+        share_bar(mut v, w, sum.bytes, most, dim)
+        let label = fit(mut v, if name == "" { "Other" } else { name }, w - 140.0, ui.Font.sized(13.0, ui.FACE_MEDIUM), .Middle)
+        share_words(mut v, label, sum, on, dim)
+    }
+}
+
+priv fn nothing_here(mut v: ui.View<Msg>) { say(mut v, "none", "Nothing here matches.", 13.0, ui.FACE_REGULAR, 0.62) }
+
+priv fn share_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 7.0, clip_children: true, bg: .Some(ink(SOLID, 1.0)), hover_bg: .Some(ink(LIFTED, 1.0))
+        border_w: 1.0, border: .Some(ink(BONE, if on { 0.8 } else { 0.0 }))
+    })
+}
+
+/// The red behind a row, as long as its size beside the largest one.
+priv fn share_bar(mut v: ui.View<Msg>, w: f32, bytes: u64, most: u64, dim: f32) {
+    let long = if bytes == 0 { 0.0 } else { std.num.max(3.0, w * (bytes.to_f64() / most.to_f64()).to_f32()) }
+    let style = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(0x5a0714, dim), to: ink(0xb81128, dim) }) })
+    v.rect("red", ui.Box { w: .Fixed(long), h: .Fill, style })
+    v.spring_size()
+}
+
+/// The name, the number of folders and their size, above the red.
+priv fn share_words(mut v: ui.View<Msg>, name: str, sum: Tally, on: bool, dim: f32) {
+    v.row("words", ui.Box { h: .Fill, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        say(mut v, "name", if on { "✓  $name" } else { name.clone() }, 13.0, ui.FACE_MEDIUM, 0.96 * dim)
+        say(mut v, "count", count_text(sum.count), 11.0, ui.FACE_REGULAR, 0.70 * dim)
+        v.space()
+        say(mut v, "size", size_text(sum.bytes), 13.0, ui.FACE_MEDIUM, 0.96 * dim)
+    }
+}

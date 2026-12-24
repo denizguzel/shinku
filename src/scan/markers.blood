@@ -1,0 +1,58 @@
+/// Looks into a file of a folder where its name alone does not say enough.
+namespace shinku
+
+/// A `.git` file that points to the repository of a linked worktree.
+priv const LINKED: u32 = 1024
+
+/// The start of every CACHEDIR.TAG, see https://bford.info/cachedir/.
+priv const CACHE_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+/// The name may have become a link or a pipe since it was listed. A link is not followed, and a pipe
+/// must not make the scan wait.
+priv fn marker_flags() -> i32 { std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC }
+
+/// Whether `.git` in `dir` is a file that makes the folder a linked worktree. A submodule has such a
+/// file too, but it points into `modules`.
+priv fn linked_tree(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    try {
+        let file = dir.open_at_bytes(std.bytes.of_str(".git").view_of(), marker_flags(), 0u32)?
+        defer std.os.close_quiet(move file)
+        let buf = std.bytes.Bytes.zeroed(4096u64)
+        let n: u64 = 0
+        {
+            let into: [u8] = buf.slice_mut(0u64, 4096u64)
+            n = file.read(mut into)?
+        }
+        let text = std.text.from_utf8_lossy(buf.view_range(0u64, n)).trim().clone()
+        if !text.starts_with("gitdir: ") || text.contains("\n") { return false }
+        let parts = std.text.replace(text, "\\", "/").split("/")
+        parts.len() >= 3 && parts[parts.len() - 2] == "worktrees"
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// The inode of CACHEDIR.TAG in `dir`, if that is a real file with the signature at its start.
+priv fn cache_tag_inode(dir: std.os.DirFd) -> Option<u64> needs { std.os.Libc } {
+    try {
+        let file = dir.open_at_bytes(std.bytes.of_str("CACHEDIR.TAG").view_of(), marker_flags(), 0u32)?
+        defer std.os.close_quiet(move file)
+        // The opened file is checked, not the name, which can change at any time.
+        let st = file.fstat()?
+        if (std.sys.stat_mode(st) & 0xF000) != 0x8000 { return .None }
+        // A file that is only in the cloud would be downloaded by reading it.
+        if std.os.target_os() == 1 && (std.sys.stat_flags(st) & DATALESS) != 0 { return .None }
+        let size = CACHE_SIGNATURE.len()
+        let head = std.bytes.Bytes.zeroed(size)
+        let n: u64 = 0
+        {
+            let into: [u8] = head.slice_mut(0u64, size)
+            n = file.read(mut into)?
+        }
+        if n != size || !same(head.view_of(), CACHE_SIGNATURE) { return .None }
+        .Some(std.sys.stat_ino(st))
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Whether the file that was listed as `ino` is a true cache tag.
+priv fn valid_cache_tag(dir: std.os.DirFd, ino: u64) -> bool needs { std.os.Libc } {
+    ino != 0 && cache_tag_inode(dir) is .Some(found) && found == ino
+}

@@ -1,0 +1,136 @@
+/// The clocks of the looks, and everything moved on by one step of time.
+namespace shinku
+
+/// How long a zoom between two folders takes, in seconds.
+priv const ZOOM_TIME: f32 = 0.55
+
+/// The animation of one category row: how full it is, where the pointer touches it and how rough it is.
+@derive(Copy) struct Bar { share: f32 = 0.0, contact: f32 = 0.5, roughness: f32 = 0.0 }
+
+pub struct Looks {
+    /// How far the looks of delete mode and of deleting for good have faded in.
+    warmth: f32 = 0.0
+    heat: f32 = 0.0
+    /// The big number while it counts towards the real one.
+    total: f64 = 0.0
+    /// One per kind, so that a row keeps its liquid when the order by size changes.
+    bars: [Bar; 27] = [Bar {}; 27]
+    /// The clock of the waves.
+    time: f32 = 0.0
+}
+
+/// False once nothing moves, so that the window stops drawing. Everything then has its final value.
+pub fn App.advance(mut a: App, dt: f32) -> bool {
+    // Each part runs on its own line: `||` would skip the ones after the first that moves.
+    let moving = a.advance_layers(dt)
+    if a.reading() { moving = true }
+    if a.advance_bars(dt) { moving = true }
+    if a.advance_mood(dt) { moving = true }
+    if a.removal.advance(dt) { moving = true }
+    if a.advance_waits(dt) { moving = true }
+    if a.advance_zoom(dt) { moving = true }
+    if a.advance_total(dt) { moving = true }
+    if a.advance_cells(dt) { moving = true }
+    // The clock of the waves stands still with them.
+    if moving { a.looks.time += dt }
+    moving
+}
+
+/// Ripples the row of a category. `x` is a fraction of its width.
+fn App.touch_category(mut a: App, kind: Kind, x: f32) {
+    let i = kind.ix()
+    a.looks.bars[i].contact = std.num.clamp(x, 0.0, a.looks.bars[i].share)
+    a.looks.bars[i].roughness = 1.0
+}
+
+/// The category bars fill to their share of the largest one.
+priv fn App.advance_bars(mut a: App, dt: f32) -> bool {
+    if !a.three_d.enabled || a.list.filters.worktrees { return false }
+    let largest: u64 = 1
+    for sum in a.disk.kind_totals { largest = std.num.max(largest, sum.bytes) }
+    let still = a.three_d.is_open() && a.three_d.paused
+    let moving = false
+    for i in 0..KIND_COUNT {
+        let target = (a.disk.kind_totals[i].bytes.to_f64() / largest.to_f64()).to_f32()
+        let bar = a.looks.bars[i]
+        if still || target == 0.0 && !a.list.filters.selected(KINDS[i]) {
+            bar.share = target
+            bar.roughness = 0.0
+        } else {
+            let change = target - bar.share
+            if change.abs() > 0.0005 {
+                bar.share += change * (1.0 - std.f32.exp(-10.0 * dt))
+                bar.roughness = std.num.max(bar.roughness, std.num.min(1.0, 4.0 * change.abs()))
+                moving = true
+            } else { bar.share = target }
+            bar.roughness *= std.f32.exp(-2.8 * dt)
+            if bar.roughness > 0.01 { moving = true } else { bar.roughness = 0.0 }
+        }
+        a.looks.bars[i] = bar
+    }
+    moving
+}
+
+/// The delays: before a scan shows more, and before a gap closes.
+priv fn App.advance_waits(mut a: App, dt: f32) -> bool {
+    let moving = false
+    // Merged data waits a moment, so that a scan rebuilds the map only a few times a second.
+    if a.reading() && a.scan.unshown > 0.0 {
+        a.scan.unshown += dt
+        if a.scan.unshown > 0.16 && a.map.zoom.progress >= 1.0 {
+            a.scan.unshown = 0.0
+            a.disk.sort()
+            a.lay_out(true)
+        }
+    }
+    if a.map.closing > 0.0 {
+        a.map.closing -= dt
+        if a.map.closing <= 0.0 { a.lay_out(true) }
+        moving = true
+    }
+    moving
+}
+
+priv fn App.advance_zoom(mut a: App, dt: f32) -> bool {
+    if a.map.zoom.progress >= 1.0 { return false }
+    a.map.zoom.progress = std.num.min(1.0, a.map.zoom.progress + dt / ZOOM_TIME)
+    if a.map.zoom.progress >= 1.0 { a.map.zoom.previous.clear() }
+    true
+}
+
+/// The large number runs after the true one, and snaps when they are a few megabytes apart.
+priv fn App.advance_total(mut a: App, dt: f32) -> bool {
+    let end = a.reclaimable().to_f64()
+    if (end - a.looks.total).abs() > 5.0e6 {
+        a.looks.total += (end - a.looks.total) * (1.0 - std.f64.exp(-6.0 * dt.to_f64()))
+        true
+    } else {
+        a.looks.total = end
+        false
+    }
+}
+
+/// Fades cells in, glides them to their places and runs their liquid.
+priv fn App.advance_cells(mut a: App, dt: f32) -> bool {
+    let (w, h) = a.map_size()
+    // Slower during a scan, where the places change all the time.
+    let rate: f32 = if a.reading() { 7.0 } else { 11.0 }
+    let ease = 1.0 - std.f32.exp(-rate * dt)
+    let moving = false
+    for i in 0..a.map.cells.len() {
+        let c = a.map.cells[i]
+        if c.opacity < 1.0 {
+            c.opacity = std.num.min(1.0, c.opacity + 3.0 * dt)
+            moving = true
+        }
+        if c.distance_to_rest() > 0.0006 {
+            c.place.now = between(c.place.now, c.place.rest, ease)
+            moving = true
+        } else { c.place.now = c.place.rest }
+        c.place.drawn = part_in(c.place.now, frame_of(a.map.cells, c.frame, w, h, false))
+        if !c.group && c.step_liquid(dt) { moving = true }
+        // Written back at once: the content of a frame reads its new place.
+        a.map.cells[i] = c
+    }
+    moving
+}

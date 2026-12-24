@@ -1,0 +1,62 @@
+/// Gets a release from GitHub and checks it.
+namespace shinku
+
+/// The curl of the system. It must not leave HTTPS, also when GitHub redirects. Only the command
+/// line can name a local folder, for tests.
+priv fn curl(address: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(if std.os.target_os() == 2 { "C:\\Windows\\System32\\curl.exe" } else if std.os.target_os() == 1 { "/usr/bin/curl" } else { "curl" })
+    for a in ["--silent", "--proto", if address.starts_with("file://") { "=file" } else { "=https" }, "--user-agent", "shinku", "--connect-timeout", "5"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, address)
+    cmd
+}
+
+/// GitHub answers `latest` with the address of the newest final release, so there is no body to read.
+priv fn latest_release() -> Option<str> needs { std.sys.Process } {
+    let cmd = curl("$RELEASES/latest", ["--max-time", "5", "--output", if std.os.target_os() == 2 { "NUL" } else { "/dev/null" }, "--write-out", "%{redirect_url}"])
+    std.sys.timeout(mut cmd, 6_000_000_000)
+    let .Some(version) = newer_release(output(cmd) ?? "", VERSION) else { return .None }
+    // The macOS package joins a release later than the others.
+    let sums = curl("${release_files(version)}/SHA256SUMS", ["--fail", "--location", "--max-time", "5"])
+    std.sys.timeout(mut sums, 6_000_000_000)
+    if (output(sums) ?? "").contains("  ${package_name(version)}") { .Some(version) } else { .None }
+}
+
+/// Downloads a file, and gives up as soon as the window closes.
+priv fn download(address: str, into: str, wishes: std.sync.Channel<str>) -> bool needs { std.sys.Process } {
+    let cmd = curl(address, ["--fail", "--location", "--max-time", "900", "--max-filesize", "300000000", "--output", into.clone()])
+    let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, quiet)?
+        loop {
+            let over = try { child.wait_within(200_000_000)?.is_some() } catch { std.sys.IoError { .. } => true }
+            if over { return (move child).close_exit()? is .Code { code: 0 } }
+            if wishes.is_closed() { (move child).abort(); return false }
+            continue()
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether SHA256SUMS lists this file under this name.
+fn has_sum(sums: str, name: str, bytes: [u8]) -> bool {
+    let hash = ""
+    std.enc.push_hex(mut hash, std.crypto.sha256(bytes), 32)
+    for line in sums.split("\n") { if line.trim() == "$hash  $name" { return true } }
+    false
+}
+
+/// Gets the new program out of its package. Returns its path, or nothing.
+priv fn unpack(package: str, work: str) -> Option<str> needs { std.sys.Process } {
+    if std.os.target_os() == 2 {
+        let out = "$work/Shinku.exe"
+        return if run_tool("C:\\Windows\\System32\\tar.exe", ["-xf", package.clone(), "-C", work.clone(), "Shinku.exe"]) == "" { .Some(out) } else { .None }
+    }
+    if std.os.target_os() == 1 {
+        let (image, out) = ("$work/image", "$work/Shinku.app")
+        if run_tool("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint", image.clone(), package.clone()]) != "" { return .None }
+        let copied = run_tool("/usr/bin/ditto", ["$image/Shinku.app", out.clone()]) == ""
+        let _ = run_tool("/usr/bin/hdiutil", ["detach", "-quiet", "-force", image])
+        return if copied { .Some(out) } else { .None }
+    }
+    if run_tool("chmod", ["755", package.clone()]) == "" { .Some(package.clone()) } else { .None }
+}

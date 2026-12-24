@@ -1,0 +1,47 @@
+/// What a folder is called in the lists and on the map.
+namespace shinku
+
+/// Whether many tools use the name, so that it says nothing about whose folder it is.
+fn vague(name: str) -> bool {
+    match name {
+        "Cache" | "cache" | "Caches" | "caches" | "Cache_Data" | "Code Cache" | "GPUCache" | "CachedData" => true
+        "CacheStorage" | "Service Worker" | "Default" | "store" | "mod" | "pkg" | "registry" | "repository" => true
+        _ => false
+    }
+}
+
+pub fn title(d: Disk, it: Item) -> str {
+    let own = d.name(it.node)
+    if it.kind.by_app() {
+        let app = d.app_of(it)
+        if app != "" {
+            // The folder tells the caches of one app apart.
+            if std.text.ascii_lower_str(app) == std.text.ascii_lower_str(own) { return app }
+            return "$app · $own"
+        }
+    }
+    if vague(own) || !it.kind.in_project() && own != "Pods" { return telling_name(d, it.node) }
+    project_title(d, it, own)
+}
+
+/// The name of the folder, or of the nearest one above it that says something.
+priv fn telling_name(d: Disk, node: u32) -> str {
+    let at = node
+    loop {
+        let name = d.name(at)
+        if !vague(name) || d.parent(at) == 0 { return name }
+        at = d.parent(at)
+        continue()
+    }
+}
+
+/// Build folders are named after their project.
+priv fn project_title(d: Disk, it: Item, own: str) -> str {
+    let p = d.parent(it.node)
+    // One project can have several target folders, so keep the odd names.
+    if it.kind == .Rust && own != "target" && p != 0 { return "${d.name(p)}/$own" }
+    if p == 0 { return d.name(0) }
+    let above = d.parent(p)
+    if above == 0 { return d.name(p) }
+    "${d.name(above)}/${d.name(p)}"
+}

@@ -1,0 +1,157 @@
+/// The cells of the map: a treemap of a folder that nests as deep as there is room.
+namespace shinku
+
+/// Stands for everything that is too small to draw. It is not a node of the disk.
+pub const REST: u32 = 0xFFFF_FFFE
+
+/// The number of waves that a cell of liquid keeps track of.
+pub const MODES: u64 = 3
+
+/// The smallest area that is worth a cell, in square points.
+priv const LEAST_AREA: f64 = 70.0
+priv const MOST_CHILDREN: u64 = 160
+
+/// Where a cell is.
+@derive(Copy) pub struct Placement {
+    /// Where the cell belongs on the map, and where it is drawn now, in points.
+    rect: ui.Rect
+    drawn: ui.Rect
+    /// The place inside the frame as fractions of it, now and at rest. A frame takes its content along.
+    now: ui.Rect = ui.Rect.zero()
+    rest: ui.Rect = ui.Rect.zero()
+}
+
+/// The liquid that shows how much of a cell is reclaimable.
+@derive(Copy) pub struct Liquid {
+    /// How full the cell is, how full it should be, and how fast that changes.
+    level: f32 = 0.0
+    target: f32 = 0.0
+    speed: f32 = 0.0
+    /// Height and speed of the slowest waves.
+    wave: [f32; 3] = [0.0; 3]
+    push: [f32; 3] = [0.0; 3]
+    /// How rough the surface is, and where it was last hit, as a fraction of the width.
+    roughness: f32 = 0.0
+    contact: f32 = 0.5
+}
+
+@derive(Copy) pub struct Cell {
+    node: u32
+    /// The outermost folder that the cell stands for. It differs from `node` where folders that only
+    /// hold one folder share a cell, and it is what identifies the cell.
+    outer: u32
+    bytes: u64
+    depth: u8
+    /// The index of the cell around this one, which always comes before it, or `NONE`.
+    frame: u32
+    place: Placement
+    liquid: Liquid = Liquid {}
+    /// A frame around other cells, and whether it has room for a title.
+    group: bool = false
+    titled: bool = false
+    /// How visible the cell is, up to 1.
+    opacity: f32 = 0.0
+}
+
+fn Cell.new(node: u32, rect: ui.Rect, bytes: u64, depth: u8, frame: u32) -> Cell {
+    Cell { node, outer: node, bytes, depth, frame, place: Placement { rect, drawn: rect } }
+}
+
+/// A child of a folder, or `REST`, with the size that its area stands for.
+@derive(Copy) priv struct Child { node: u32, bytes: u64 }
+
+/// The children of `node` that are large enough for a cell in `area`, largest first.
+priv fn children(d: Disk, node: u32, area: ui.Rect, matches: bool) -> Vec<Child> {
+    let out: Vec<Child> = []
+    let total = if matches { d.reclaimable(node) } else { d.bytes(node) }
+    if total == 0 { return out }
+    let square = area.w.to_f64() * area.h.to_f64()
+    let least = (total.to_f64() * (LEAST_AREA / square)).to_u64() + 1
+    let child = d.nodes[node.to_u64()].first_child
+    while child != NONE {
+        let bytes = if matches { d.reclaimable(child) } else { d.bytes(child) }
+        if bytes >= least { out.push(Child { node: child, bytes }) }
+        child = d.nodes[child.to_u64()].next_sibling
+    }
+    if out.is_empty() { return out }
+    out.sort_by { (x: Child, y: Child) -> Ordering => y.bytes.cmp(x.bytes) }
+    if out.len() > MOST_CHILDREN { out.truncate(MOST_CHILDREN) }
+    let kept: u64 = 0
+    for e in out { kept += e.bytes }
+    // Loose small files and the children without a cell share one, if together they are large enough.
+    let rest = total.saturating_sub(kept)
+    if rest >= least {
+        out.push(Child { node: REST, bytes: rest })
+        out.sort_by { (x: Child, y: Child) -> Ordering => y.bytes.cmp(x.bytes) }
+    }
+    out
+}
+
+/// Whether a folder can show its content. The map keeps items closed. The 3D view (`detail`) opens
+/// them and shows smaller cells.
+priv fn opens(d: Disk, node: u32, r: ui.Rect, depth: u8, detail: bool) -> bool {
+    if node == REST || !d.is_dir(node) { return false }
+    if detail { depth < 8 && r.w > 14.0 && r.h > 14.0 }
+    else { d.item_at(node).is_none() && r.w > 26.0 && r.h > 26.0 }
+}
+
+/// Takes half of the gap off each side. Edges on half points are whole pixels on sharp screens.
+priv fn shrink(r: ui.Rect, gap: f32) -> ui.Rect {
+    let left = snap(r.x + gap * 0.5)
+    let top = snap(r.y + gap * 0.5)
+    let right = snap(r.x + r.w - gap * 0.5)
+    let bottom = snap(r.y + r.h - gap * 0.5)
+    ui.Rect.new(left, top, std.num.max(right - left, 1.0), std.num.max(bottom - top, 1.0))
+}
+
+priv fn snap(v: f32) -> f32 { std.f32.floor(v * 2.0 + 0.5) * 0.5 }
+
+/// Appends the cells for the content of `node`, laid out in `area`.
+priv fn fill(d: Disk, node: u32, area: ui.Rect, depth: u8, up: u32, matches: bool, detail: bool, mut out: Vec<Cell>) {
+    let list = children(d, node, area, matches)
+    let sizes: Vec<f64> = []
+    for e in list { sizes.push(e.bytes.to_f64()) }
+    let rects = squarify(sizes.view_of(), area)
+    let gap: f32 = if depth == 0 { 5.0 } else if depth == 1 { 3.0 } else { 2.0 }
+    for i in 0..rects.len() {
+        let child = list[i].node
+        let r = shrink(rects[i], gap)
+        let c = Cell.new(child, r, list[i].bytes, depth, up)
+        if !opens(d, child, r, depth, detail) { out.push(c); continue }
+
+        c.titled = r.w > 66.0 && r.h > 48.0
+        let side: f32 = if depth == 0 { 5.0 } else { 3.0 }
+        let strip: f32 = if detail || !c.titled { side } else if depth == 0 { 26.0 } else { 20.0 }
+        let room = ui.Rect.new(r.x + side - 1.0, r.y + strip - 1.0, r.w - 2.0 * side + 2.0, r.h - strip - side + 2.0)
+        // Match totals stop at items, so everything inside one counts.
+        let counted = matches && !(detail && d.item_at(child).is_some())
+        let content = children(d, c.node, room, counted)
+        // A folder that only holds another folder says nothing, so both share a cell.
+        while !detail && content.len() == 1 && content[0].node != REST && d.is_dir(content[0].node) && d.item_at(content[0].node).is_none() {
+            c.node = content[0].node
+            content = children(d, c.node, room, counted)
+        }
+        c.group = detail && !content.is_empty() || content.len() > 1
+            || content.len() == 1 && content[0].node != REST && d.item_at(content[0].node).is_some()
+        out.push(c)
+        if c.group { fill(d, c.node, room, depth + 1, (out.len() - 1).to_u32(), counted, detail, mut out) }
+    }
+}
+
+/// The cells of the map of `node` in a map of `w` by `h` points.
+pub fn cells(d: Disk, node: u32, w: f32, h: f32, matches: bool) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let whole = ui.Rect.new(0.0, 0.0, w, h)
+    // A worktree that is reclaimable as a whole is one cell.
+    if d.shows_worktrees && d.item_at(node).is_some() && d.reclaimable(node) == d.bytes(node) {
+        out.push(Cell.new(node, whole, d.bytes(node), 0, NONE))
+    } else {
+        fill(d, node, whole, 0, NONE, matches, false, mut out)
+    }
+    for i in 0..out.len() {
+        let place = part_of(out[i].place.rect, frame_of(out, out[i].frame, w, h, true))
+        out[i].place.rest = place
+        out[i].place.now = place
+    }
+    out
+}

@@ -1,0 +1,67 @@
+/// Does what the window asks for outside of it, on a task of its own so that a slow tool never stops
+/// the window.
+namespace shinku
+
+/// Its exit code is 1 even when it worked.
+priv const EXPLORER: str = "C:\\Windows\\explorer.exe"
+
+/// Runs jobs until the channel closes.
+fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, home: str, own: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder, Remover } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match job {
+            // The window does these itself.
+            .Scan => {}
+            .Update { .. } => {}
+            .Check { node, path, online } => { let _ = results.try_send(.Checked { node, review: review_tree(usual_path(path), online) }) }
+            // Exactly one answer each: the removal of many folders counts them.
+            .Remove { node, path, identity, forever } => { let _ = results.try_send(.Removed { node, problem: remove_folder(usual_path(path), identity, forever, home, own) }) }
+            .Desktop(job) => do_on_desktop(move job)
+        }
+        continue()
+    }
+}
+
+priv fn do_on_desktop(move job: DesktopJob) needs { std.sys.Process, std.sys.Fs } {
+    match move job {
+        .Reveal { path } => reveal_path(usual_path(path))
+        .Open { path } => open_folder(usual_path(path))
+        .Page { address } => open_page(address)
+    }
+}
+
+/// Shows the folder in the file manager, selected where that can be done.
+priv fn reveal_path(path: str) needs { std.sys.Process } {
+    if std.os.target_os() == 2 { let _ = run_tool(EXPLORER, ["/select,", path.clone()]) }
+    else if std.os.target_os() == 1 { let _ = run_tool("/usr/bin/open", ["-R", path.clone()]) }
+    else if path.starts_with("/") {
+        // xdg-open cannot select, so it opens the folder around it.
+        let parent = std.path.parent(path) ?? "/"
+        if parent.contains("\u{FFFD}") { return }
+        // With the slash it can only open a folder, never a file.
+        if !parent.ends_with("/") { parent.push("/") }
+        let _ = run_tool("xdg-open", [move parent])
+    }
+}
+
+priv fn open_folder(path: str) needs { std.sys.Process } {
+    if std.os.target_os() == 2 { let _ = run_tool(EXPLORER, [path.clone()]) }
+    else { let _ = run_tool("/usr/bin/open", ["-a", "Finder", path.clone()]) }
+}
+
+priv fn open_page(address: str) needs { std.sys.Process } {
+    let program = if std.os.target_os() == 2 { EXPLORER } else if std.os.target_os() == 1 { "/usr/bin/open" } else { "xdg-open" }
+    let _ = run_tool(program, [address.clone()])
+}
+
+/// Runs a program without a shell. Returns what went wrong, or nothing.
+fn run_tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let done = std.sys.Process.run_status(cmd)?
+        if done.status is .Code { code } && code == 0 { return "" }
+        let said = done.stderr.trim()
+        if said == "" { "$program failed" } else { said.clone() }
+    } catch { std.sys.IoError { .. } => "$program did not start" }
+}

@@ -1,0 +1,52 @@
+/// Squarified treemaps (Bruls, Huizing and van Wijk, 2000): rectangles with areas in proportion to
+/// sizes, as close to squares as they can be.
+namespace shinku
+
+/// One rectangle for each size, in the same order, together filling `area`. The sizes are positive,
+/// largest first.
+pub fn squarify(sizes: [f64], area: ui.Rect) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let sum: f64 = 0.0
+    for size in sizes { sum += size }
+    if !(sum > 0.0) || area.w <= 0.0 || area.h <= 0.0 { return out }
+    // Square points for one unit of size.
+    let scale = area.w.to_f64() * area.h.to_f64() / sum
+    // The part of the area that is still free.
+    let x = area.x.to_f64()
+    let y = area.y.to_f64()
+    let w = area.w.to_f64()
+    let h = area.h.to_f64()
+    let first: u64 = 0
+    while first < sizes.len {
+        // A row lies along the shorter side of the free part.
+        let column = w >= h
+        let side = if column { h } else { w }
+        let largest = sizes[first] * scale
+        let row = largest
+        let end = first + 1
+        while end < sizes.len {
+            let next = sizes[end] * scale
+            if worst(side, row + next, largest, next) > worst(side, row, largest, sizes[end - 1] * scale) { break }
+            row += next
+            end += 1
+        }
+        let thick = row / side
+        let along: f64 = 0.0
+        for i in first..end {
+            let long = sizes[i] * scale / thick
+            out.push(if column { ui.Rect.new(x.to_f32(), (y + along).to_f32(), thick.to_f32(), long.to_f32()) }
+                else { ui.Rect.new((x + along).to_f32(), y.to_f32(), long.to_f32(), thick.to_f32()) })
+            along += long
+        }
+        if column { x += thick; w -= thick } else { y += thick; h -= thick }
+        first = end
+    }
+    out
+}
+
+/// The worst aspect ratio in a row of total area `sum` on a side of length `side`.
+priv fn worst(side: f64, sum: f64, largest: f64, smallest: f64) -> f64 {
+    let s2 = side * side
+    let sum2 = sum * sum
+    std.num.max(s2 * largest / sum2, sum2 / (s2 * smallest))
+}

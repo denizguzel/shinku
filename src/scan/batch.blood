@@ -1,0 +1,49 @@
+/// What the workers of a scan hand to the tree: folders that they listed, and what is in them.
+namespace shinku
+
+/// No node.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// A run of records in one of the lists of a batch, from `start` to before `end`.
+@derive(Copy) pub struct Span { start: u32 = 0, end: u32 = 0 }
+
+/// One folder that was listed.
+@derive(Copy) priv struct ListedFolder {
+    identity: FolderId = FolderId {}
+    id: u32
+    /// Bytes of the files directly in it that are too small for a node.
+    small_bytes: u64 = 0
+    files: u32 = 0
+    /// Unix seconds of the newest file directly in it.
+    changed: u32 = 0
+    markers: u32 = 0
+    /// Its folders and large files, in the batch's `children`.
+    children: Span = Span {}
+    /// Its files that share their space, in the batch's `shared`.
+    shared: Span = Span {}
+    denied: bool = false
+    skipped: bool = false
+}
+
+/// A folder or a large file in a listed folder. Its name is a range of the batch's `names`.
+@derive(Copy) priv struct ChildRecord { id: u32, name_at: u32, name_len: u16, dir: bool, bytes: u64, changed: u32 }
+
+/// A file whose space other names may reach too. `node` gets the bytes, if the space that `key`
+/// names is not counted yet.
+@derive(Copy) priv struct SharedFile { key: u64, node: u32, bytes: u64 }
+
+pub struct Batch {
+    folders: Vec<ListedFolder>
+    children: Vec<ChildRecord>
+    shared: Vec<SharedFile>
+    names: std.bytes.Bytes
+    mounts: Vec<Mount> = []
+    stopped_distros: Vec<str> = []
+}
+
+fn Batch.new() -> Batch { Batch { folders: [], children: [], shared: [], names: std.bytes.Bytes.new() } }
+
+fn Batch.add_child(mut b: Batch, id: u32, name: [u8], dir: bool, bytes: u64, changed: u32) {
+    b.children.push(ChildRecord { id, name_at: b.names.len().to_u32(), name_len: name.len.to_u16(), dir, bytes, changed })
+    b.names.push_bytes(name)
+}

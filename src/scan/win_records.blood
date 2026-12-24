@@ -1,0 +1,40 @@
+/// Reads the records that Windows returns for the entries of a folder, `FILE_ID_BOTH_DIR_INFO` and
+/// `FILE_FULL_DIR_INFO` of winbase.h.
+namespace shinku
+
+/// Where the name starts in a record with a file id, and in one without.
+priv const WIN_ID_NAME: u64 = 104
+priv const WIN_PLAIN_NAME: u64 = 68
+
+/// A FILETIME, in 100 ns since 1601, as Unix seconds.
+priv fn win_time(high: u32, low: u32) -> u32 {
+    let ticks = (high.to_u64() << 32) | low.to_u64()
+    std.num.min((ticks / 10_000_000).saturating_sub(11_644_473_600u64), 0xFFFF_FFFFu64).to_u32()
+}
+
+/// A link (reparse point), or a file that is only online (offline, recall on open or on access).
+/// Links are never followed and nothing is downloaded.
+priv fn win_skip(attrs: u32) -> bool { (attrs & 0x0044_1400) != 0 }
+
+/// The record at `at`. `name` is one of the two name offsets.
+priv fn win_entry(raw: [u8], at: u64, name: u64) -> Entry {
+    let step = std.bytes.load_u32_le(raw, at).to_u64()
+    let written = std.bytes.load_u64_le(raw, at + 24)
+    let length = std.bytes.load_u64_le(raw, at + 40)
+    let taken = std.bytes.load_u64_le(raw, at + 48)
+    let attrs = std.bytes.load_u32_le(raw, at + 56)
+    let id = if name == WIN_ID_NAME { std.bytes.load_u64_le(raw, at + 96) } else { 0 }
+    Entry {
+        next: if step == 0 { 0 } else { at + step }
+        name_from: at + name
+        name_to: at + name + std.bytes.load_u32_le(raw, at + 60).to_u64()
+        kind: if (attrs & 0x10) != 0 { .Folder } else { .File }
+        flags: attrs
+        // ReFS gives all ones for an id that does not fit.
+        file_id: if id == std.u64.MAX { 0 } else { id }
+        bytes: taken
+        changed: win_time((written >> 32).to_u32(), (written & 0xFFFF_FFFF).to_u32())
+        // No space for a file with contents, which is neither sparse nor NTFS compressed.
+        packed: taken == 0 && length > 0 && (attrs & 0x0A00) == 0
+    }
+}

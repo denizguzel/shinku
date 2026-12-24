@@ -1,0 +1,106 @@
+/// What the user has chosen to act on: nothing, one folder, or several checked in the list.
+namespace shinku
+
+/// The checked folders, by node so that sorting and paging keep them. Never empty.
+pub struct Selection {
+    nodes: Vec<u32>
+    /// Their paths are on the panel, to check before they all go.
+    reviewing: bool = false
+}
+
+pub enum Choice {
+    Nothing
+    /// The folder or file that the card in the panel is about.
+    Folder(u32)
+    Selection(Selection)
+}
+
+/// The folder of the card.
+pub fn App.picked(a: App) -> Option<u32> {
+    match a.choice {
+        .Folder(node) => .Some(node)
+        _ => .None
+    }
+}
+
+/// The checked folders, in the order of checking.
+fn App.selected(a: App) -> Vec<u32> {
+    match a.choice {
+        .Selection(s) => s.nodes.clone()
+        _ => []
+    }
+}
+
+fn App.reviewing(a: App) -> bool {
+    match a.choice {
+        .Selection(s) => s.reviewing
+        _ => false
+    }
+}
+
+fn App.selected_bytes(a: App) -> u64 {
+    let total: u64 = 0
+    for node in a.selected() { total += a.disk.bytes(node) }
+    total
+}
+
+fn App.on_select(mut a: App, msg: SelectMsg) {
+    match msg {
+        .Pick(node) => a.pick(node)
+        .Toggle(node) => a.toggle_selected(node)
+        .Review => if a.choice is .Selection(_) { a.choice = .Selection(Selection { nodes: a.selected(), reviewing: true }) }
+        .Clear => a.drop_selection()
+    }
+}
+
+fn App.drop_selection(mut a: App) {
+    if a.choice is .Selection(_) { a.choice = .Nothing }
+}
+
+/// A selection must not outlive a change of what the user sees.
+fn App.selection_swallows(mut a: App, msg: Msg) -> bool {
+    if !(a.choice is .Selection(_)) { return false }
+    match msg {
+        // One step out of the review, then out of the selection.
+        .Back => {
+            if a.reviewing() { a.choice = .Selection(Selection { nodes: a.selected() }) } else { a.choice = .Nothing }
+            true
+        }
+        // There is no one folder to act on.
+        .Folder(.Open) | .Folder(.CopyPath) => true
+        _ => {
+            if !keeps_selection(msg) { a.choice = .Nothing }
+            false
+        }
+    }
+}
+
+priv fn keeps_selection(msg: Msg) -> bool {
+    match msg {
+        .Removal(.RemoveSelected) | .Map(.Hover { .. }) | .Map(.Leave) | .Update(.Press) => true
+        .Select(.Toggle(_)) | .Select(.Review) | .Select(.Clear) => true
+        .List(.TouchCategory { .. }) | .List(.Sort) | .List(.Page(_)) => true
+        .ThreeD(.Pause) | .ThreeD(.Detail) => true
+        .Scan(.Unreadable) | .Scan(.ShowUnreadable(_)) | .Scan(.WakeWsl) => true
+        _ => false
+    }
+}
+
+/// Picks a folder in a list. The map and the page of the list stay as they are.
+fn App.pick(mut a: App, node: u32) {
+    if a.reading() || a.disk.reclaimable(node) == 0 { return }
+    a.choice = .Folder(node)
+    a.panel.note = ""
+    for c in mut a.map.cells { if c.node == node { c.splash(0.0, 150.0) } }
+}
+
+/// Checks or unchecks a folder that can be removed.
+fn App.toggle_selected(mut a: App, node: u32) {
+    if !a.idle() || a.choice is .Folder(_) || !a.can_remove(node) { return }
+    a.panel.note = ""
+    let nodes = a.selected()
+    let was: Option<u64> = .None
+    for i in 0..nodes.len() { if nodes[i] == node { was = .Some(i) } }
+    if was is .Some(i) { let _ = nodes.try_remove(i) } else { nodes.push(node) }
+    a.choice = if nodes.is_empty() { .Nothing } else { .Selection(Selection { nodes: move nodes }) }
+}

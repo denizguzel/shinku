@@ -1,0 +1,99 @@
+/// What the pointer does on the map, in the 3D view and on the category rows.
+namespace shinku
+
+@derive(Copy) pub struct Pointer {
+    /// Where it is on the map.
+    at: Option<(f32, f32)> = .None
+    /// The node under it, on the flat map by its outermost folder.
+    over: Option<u32> = .None
+}
+
+/// The cell that a click at a point of the map acts on.
+fn App.target(a: App, x: f32, y: f32) -> Option<u64> {
+    let .Some(front) = hit(a.map.cells, x, y) else { return .None }
+    let c = a.map.cells[front]
+    if c.node == REST && c.depth == 0 { return .None }
+    if c.group || c.node != REST && a.disk.item_at(c.node).is_some() { return .Some(front) }
+    // Anything else opens one level down, not the deepest folder under the pointer.
+    let at = front
+    while a.map.cells[at].depth > 0 { at -= 1 }
+    .Some(at)
+}
+
+/// A folder that is not itself an item is entered. An item is picked.
+priv fn App.enterable(a: App, node: u32) -> bool { a.disk.is_dir(node) && a.disk.item_at(node).is_none() }
+
+fn App.press_at(mut a: App, x: f32, y: f32) {
+    // In the 3D view a press can turn into a drag, so it acts on release.
+    if a.three_d.spread > 0.0 {
+        a.three_d.drag = .Pressed { x, turn: a.three_d.turn }
+        return
+    }
+    // The cells are not where they seem to be while the zoom has far to go.
+    if a.map.zoom.progress < 0.55 { return }
+    let .Some(i) = a.target(x, y) else { return }
+    let node = a.map.cells[i].node
+    if a.disk.bytes(node) == 0 { return }
+    a.panel.note = ""
+    if a.enterable(node) {
+        a.choice = .Nothing
+        a.go(node)
+    } else {
+        a.choice = .Folder(node)
+        let left = a.map.cells[i].place.drawn.x
+        a.map.cells[i].splash(x - left, 150.0)
+    }
+}
+
+fn App.release(mut a: App, x: f32, y: f32) {
+    let was = a.three_d.drag
+    a.three_d.drag = .None
+    if !(was is .Pressed { .. }) { return }
+    let .Some(node) = a.layer_hit(x, y, true) else { return }
+    a.panel.note = ""
+    if a.enterable(node) {
+        a.choice = .Nothing
+        if a.three_d.trace == .Overview { a.three_d.trace = .Unset }
+        a.go(node)
+    } else { a.choice = .Folder(node) }
+}
+
+fn App.pointer_left(mut a: App) {
+    a.three_d.drag = .None
+    a.pointer = Pointer {}
+}
+
+fn App.hover_at(mut a: App, x: f32, y: f32) {
+    if a.three_d.spread > 0.0 { a.hover_layers(x, y); return }
+    if hit(a.map.cells, x, y) is .Some(i) && !a.map.cells[i].group {
+        // The faster the pointer moves, the harder the liquid moves. A resting one does nothing.
+        let force: f32 = if a.pointer.at is .Some(last) {
+            let (dx, dy) = (x - last.0, y - last.1)
+            std.num.min(62.0, 3.2 * std.f32.sqrt(dx * dx + dy * dy))
+        } else { 36.0 }
+        if force > 0.0 {
+            let left = a.map.cells[i].place.drawn.x
+            a.map.cells[i].splash(x - left, force)
+        }
+    }
+    a.pointer.at = .Some((x, y))
+    a.pointer.over = if a.target(x, y) is .Some(i) { .Some(a.map.cells[i].outer) } else { .None }
+}
+
+/// Turns the 3D view while it is dragged, else finds what is under the pointer.
+priv fn App.hover_layers(mut a: App, x: f32, y: f32) {
+    a.pointer.at = .Some((x, y))
+    match a.three_d.drag {
+        // A small slip of the hand is still a click.
+        .Pressed { x: from, turn } => if (x - from).abs() > 4.0 { a.turn_layers(from, turn, x); return }
+        .Turning { x: from, turn } => { a.turn_layers(from, turn, x); return }
+        .None => {}
+    }
+    a.pointer.over = a.layer_hit(x, y, false)
+}
+
+priv fn App.turn_layers(mut a: App, from: f32, turn: f32, x: f32) {
+    a.three_d.drag = .Turning { x: from, turn }
+    a.three_d.turn = std.num.clamp(turn + (x - from) * 0.003, -0.5, 0.5)
+    a.pointer.over = .None
+}

@@ -1,0 +1,58 @@
+namespace shinku
+
+test "only a newer final release of this repository is offered" {
+    let page = "https://github.com/denizguzel/shinku/releases/tag/v"
+    assert newer_release("${page}0.2.0", "0.1.9") == Option.Some("0.2.0")
+    assert newer_release("${page}0.10.0", "0.9.0") == Option.Some("0.10.0")
+    assert newer_release("${page}1.0.0", "0.9.9") == Option.Some("1.0.0")
+    for same_or_older in ["0.2.0", "0.1.9", "0.0.3"] { assert newer_release("$page$same_or_older", "0.2.0") is .None }
+    for odd in ["0.3.0-rc.1", "0.3", "0.3.0.1", "0.3.x", "0..1", "", "0.3.0/../../x", "99999999999999999999.0.0"] { assert newer_release("$page$odd", "0.2.0") is .None }
+    // Without a release, GitHub sends `latest` to the list.
+    assert newer_release("https://github.com/denizguzel/shinku/releases", "0.2.0") is .None
+    assert newer_release("https://example.com/denizguzel/shinku/releases/tag/v9.0.0", "0.2.0") is .None
+    assert version_numbers(VERSION).is_some()
+}
+
+test "an update replaces the package that Shinku runs from, and nothing else" {
+    if std.os.target_os() == 2 { assert update_target("C:\\Tools\\Shinku.exe", "", "") == Option.Some("C:\\Tools\\Shinku.exe") }
+    else if std.os.target_os() == 1 {
+        assert update_target("/Applications/Shinku.app/Contents/MacOS/Shinku", "", "") == Option.Some("/Applications/Shinku.app")
+        assert update_target("/repo/shinku", "", "") is .None
+    } else {
+        assert update_target("/tmp/.mount_a/usr/bin/shinku", "/home/me/Shinku.AppImage", "/tmp/.mount_a") == Option.Some("/home/me/Shinku.AppImage")
+        assert update_target("/usr/bin/shinku", "", "") is .None
+        // Started from a terminal that is an AppImage.
+        assert update_target("/usr/bin/shinku", "/home/me/Terminal.AppImage", "/tmp/.mount_b") is .None
+    }
+}
+
+test "a download must be in the checksums under its own name" {
+    let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.zip\ncb8379ac2098aa165029e3938a51da0bcecfc008fd6795f401178647f96c5b34  b.zip\n"
+    assert has_sum(sums, "a.zip", b"abc")
+    assert !has_sum(sums, "b.zip", b"abc")
+    assert !has_sum(sums, "a.zip", b"abd")
+    assert !has_sum("", "a.zip", b"abc")
+}
+
+test "the update button installs, then restarts, and falls back to the page" {
+    let a = App.new("/x", Disk.new("/x", 0))
+    a.act(.Update(.Press))
+    assert a.outbox.jobs.is_empty()
+    a.take(.Update(.Newer { version: "9.8.7", here: true }))
+    a.act(.Update(.Press))
+    a.act(.Update(.Press))
+    assert a.outbox.jobs.len() == 1 && a.outbox.jobs[0] is .Update { version: "9.8.7" }
+    a.take(.Update(.Newer { version: "9.9.0", here: true }))
+    assert a.update.version == Option.Some("9.8.7") && a.update.stage != .Restarting
+    a.take(.Update(.Finished { problem: "" }))
+    a.act(.Update(.Press))
+    assert a.update.stage == .Restarting
+
+    let b = App.new("/x", Disk.new("/x", 0))
+    b.take(.Update(.Newer { version: "9.8.7", here: true }))
+    b.act(.Update(.Press))
+    b.take(.Update(.Finished { problem: "the download failed" }))
+    b.act(.Update(.Press))
+    assert b.update.stage != .Restarting && b.update.problem.contains("the download failed")
+    assert b.outbox.jobs.len() == 2 && b.outbox.jobs[1] is .Desktop(.Page { address: "https://github.com/denizguzel/shinku/releases/tag/v9.8.7" })
+}

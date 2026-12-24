@@ -1,0 +1,168 @@
+/// The list of what can go: its filters, order and pages, and the worktrees in it.
+namespace shinku
+
+/// The choices of the age filter, in days. The first one sets no limit.
+pub const AGES: [u64; 5] = [0, 30, 90, 180, 365]
+
+@derive(Copy, Eq) pub enum Order { Largest, Oldest }
+
+pub struct ItemList {
+    filters: Filters = Filters {}
+    /// The matching items, as indices into `disk.items`.
+    results: Vec<u32> = []
+    order: Order = .Largest
+    page: u64 = 0
+    /// What Git said about each checked worktree.
+    reviews: std.Map<u32, Review> = std.Map.new()
+}
+
+fn App.on_list(mut a: App, msg: ListMsg) {
+    match msg {
+        .Worktrees(on) => a.show_worktrees(on)
+        .CheckWorktree(online) => a.check_worktree(online)
+        .Search(query) => a.search(query)
+        .Size(i) => a.filter_size(i)
+        .Age(i) => a.filter_age(i)
+        .Category(kind) => a.toggle_category(kind)
+        .AppGroup(name) => a.toggle_app(name)
+        .Reset => a.reset_filters()
+        .MatchesOnly(on) => a.show_matches_only(on)
+        .Sort => {
+            a.list.order = if a.list.order == .Largest { .Oldest } else { .Largest }
+            a.collect_results()
+        }
+        .Page(next) => a.turn_page(next)
+        .TouchCategory { kind, x } => a.touch_category(kind, x)
+    }
+}
+
+/// Matches the items again after the filters or the folder changed. What was chosen or confirmed
+/// before may not be listed any more.
+fn App.refilter(mut a: App) {
+    a.drop_selection()
+    a.removal.cancel_confirmation()
+    a.disk.measure(a.list.filters, a.map.focus)
+    a.collect_results()
+    a.aim()
+}
+
+fn App.collect_results(mut a: App) {
+    let matched: Vec<u32> = []
+    for i in 0..a.disk.items.len() { if a.disk.items[i].matched { matched.push(i.to_u32()) } }
+    if a.list.order == .Oldest {
+        let items: view Vec<Item> = a.disk.items
+        matched.sort_by(|x, y| items[x.to_u64()].changed.cmp(items[y.to_u64()].changed).then(x.cmp(y)))
+    }
+    a.list.results = move matched
+    a.list.page = 0
+}
+
+/// Rows on a page of the list. The window has 540 points of other things, and a row takes 36.
+fn App.page_size(a: App) -> u64 { std.num.clamp(((a.window.h - 540.0) / 36.0).to_i64(), 3i64, 7i64).to_u64() }
+
+priv fn App.turn_page(mut a: App, next: bool) {
+    if next {
+        if (a.list.page + 1) * a.page_size() < a.list.results.len() { a.list.page += 1 }
+    } else if a.list.page > 0 { a.list.page -= 1 }
+}
+
+priv fn App.filters_changed(mut a: App) {
+    a.choice = .Nothing
+    a.pointer = Pointer {}
+    a.panel.note = ""
+    a.map.end_zoom()
+    a.refilter()
+    a.lay_out(true)
+}
+
+/// Sizes the map by matches while a filter is set.
+priv fn App.size_by_filters(mut a: App) { a.map.matches_only = a.list.filters.active() }
+
+priv fn App.show_worktrees(mut a: App, on: bool) {
+    if !a.idle() || a.list.filters.worktrees == on { return }
+    a.list.filters.worktrees = on
+    a.list.filters.categories = 0
+    a.list.filters.app = .None
+    a.size_by_filters()
+    a.filters_changed()
+}
+
+priv fn App.search(mut a: App, query: str) {
+    if a.reading() { return }
+    a.list.filters.query = query.clone()
+    a.size_by_filters()
+    a.filters_changed()
+}
+
+priv fn App.show_matches_only(mut a: App, on: bool) {
+    if a.reading() || a.map.matches_only == on { return }
+    a.map.matches_only = on
+    a.filters_changed()
+}
+
+priv fn App.reset_filters(mut a: App) {
+    if a.reading() { return }
+    a.list.filters = Filters {}
+    a.map.matches_only = false
+    a.filters_changed()
+}
+
+priv fn App.filter_age(mut a: App, i: u64) {
+    if a.reading() { return }
+    a.list.filters.age = i
+    a.size_by_filters()
+    a.filters_changed()
+}
+
+priv fn App.filter_size(mut a: App, i: u64) {
+    if a.reading() { return }
+    a.list.filters.size = i
+    a.size_by_filters()
+    a.filters_changed()
+}
+
+priv fn App.toggle_category(mut a: App, k: Kind) {
+    if a.list.filters.worktrees || a.reading() { return }
+    a.looks.bars[k.ix()].roughness = 1.0
+    a.list.filters.categories = a.list.filters.categories ^ k.bit()
+    a.list.filters.app = .None
+    a.size_by_filters()
+    a.filters_changed()
+}
+
+/// Shows the caches of one app only, or of all apps again.
+priv fn App.toggle_app(mut a: App, name: str) {
+    if a.list.filters.app_kind().is_none() || a.reading() { return }
+    let shown = if a.list.filters.app is .Some(now) { now == name } else { false }
+    a.list.filters.app = if shown { .None } else { .Some(name.clone()) }
+    a.filters_changed()
+}
+
+/// Asks Git whether the picked worktree can go, and GitHub too when `online`.
+priv fn App.check_worktree(mut a: App, online: bool) {
+    if !a.idle() { return }
+    let .Some(it) = a.item() else { return }
+    if it.kind != .Tree { return }
+    a.activity = .Checking(it.node)
+    a.outbox.jobs.push(.Check { node: it.node, path: a.disk.path(it.node), online })
+}
+
+/// Whether Git is looking at this worktree now.
+fn App.checking(a: App, node: u32) -> bool {
+    match a.activity {
+        .Checking(at) => at == node
+        _ => false
+    }
+}
+
+fn App.checked(mut a: App, node: u32, move review: Review) {
+    if a.activity is .Checking(_) { a.activity = .Idle }
+    a.list.reviews.insert(node, move review)
+}
+
+/// The cleanup item that is picked.
+pub fn App.item(a: App) -> Option<Item> {
+    let .Some(node) = a.picked() else { return .None }
+    let .Some(i) = a.disk.item_at(node) else { return .None }
+    .Some(a.disk.items[i])
+}

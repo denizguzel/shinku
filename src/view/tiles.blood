@@ -1,0 +1,82 @@
+/// Draws cells and the brand drop with plain quads, where there are no custom shaders.
+namespace shinku
+
+priv fn slab(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    if w > 0.0 && h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: color }) }
+}
+
+/// One cell at `r` on the screen. `hot` is under the pointer or picked.
+fn flat_cell(mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32, hot: bool) {
+    let filled = !c.group && c.node != REST && c.liquid.level > 0.0
+    let ground: u32 = if c.group { 0x171013 } else if c.node == REST { 0x130e10 } else if c.depth > 0 { 0x261b21 } else { 0x20171c }
+    let edge = if hot { ink(BONE, alpha * 0.85) } else if filled { ink(0xa8323f, alpha) } else { ink(BONE, alpha * 0.10) }
+    let _ = v.paint_rect(ui.PaintRect { at: r, radius: 3.0, fill: ink(ground, alpha), border_w: if hot { 2.0 } else { 1.0 }, border_color: edge })
+    if !filled || r.w < 4.0 || r.h < 4.0 { return }
+
+    let x = r.x + 1.0
+    let w = r.w - 2.0
+    let top = r.y + 1.0
+    let floor = r.y + r.h - 1.0
+    let level = std.num.min(c.liquid.level, 1.0)
+    let surface = floor - level * std.num.max(floor - top - air(r.h), 0.0)
+    let liquid = ink(if hot { 0xd01a31 } else { 0x960f22 }, alpha)
+    let line = ink(if hot { 0xffa090 } else { 0xff6a5c }, alpha)
+    let moving = c.liquid.roughness > 0.0 || c.liquid.wave[0] != 0.0 || c.liquid.wave[1] != 0.0 || c.liquid.wave[2] != 0.0
+    if !moving || r.w < 48.0 || r.h < 30.0 {
+        slab(mut v, x, surface, w, floor - surface, liquid)
+        slab(mut v, x, surface, w, std.num.min(1.5, floor - surface), line)
+        return
+    }
+    let count = std.num.clamp((w / 3.0).to_u64(), 8, 200)
+    let step = w / count.to_f32()
+    for i in 0..count {
+        let u = (i.to_f32() + 0.5) / count.to_f32() * std.f32.PI
+        let rise = c.liquid.wave[0] * std.f32.cos(u) + c.liquid.wave[1] * std.f32.cos(2.0 * u) + c.liquid.wave[2] * std.f32.cos(3.0 * u)
+        let y = std.num.clamp(surface - rise, top, floor)
+        let left = x + i.to_f32() * step
+        slab(mut v, left, y, step, floor - y, liquid)
+        slab(mut v, left, y, step, std.num.min(1.5, floor - y), line)
+    }
+}
+
+/// Half the width and the middle of the brand drop at height `y`, in units of its width. The shape is
+/// that of `shinku_drop` in the shader and of `tools/pictures/icon.py`.
+priv fn drop_edge(y: f32) -> (f32, f32) {
+    if y >= 0.4217 {
+        let dy = y - 0.715
+        return (std.f32.sqrt(std.num.max(0.43 * 0.43 - dy * dy, 0.0)), 0.5)
+    }
+    let t = std.num.max(y, 0.0) / 0.4217
+    (0.3145 * std.f32.pow(t, 1.25), 0.5 + 0.07 * (1.0 - t) * (1.0 - t))
+}
+
+/// Half of the width of a circle of radius `r` at `dy` from its middle.
+priv fn chord(r: f32, dy: f32) -> f32 { std.f32.sqrt(std.num.max(r * r - dy * dy, 0.0)) }
+
+/// The brand drop, `size` wide, filled from the bottom to `level`: thin strips, with the hub of a
+/// disk left open and the quarter that can go in coral.
+fn flat_drop(mut v: ui.View<Msg>, x: f32, y: f32, size: f32, level: f32) {
+    let rows = std.num.clamp((size * 1.145).to_u64(), 16, 100)
+    let step = 1.145 / rows.to_f32()
+    let surface = 1.145 * (1.0 - std.num.clamp(level, 0.0, 1.0))
+    for i in 0..rows {
+        let at = (i.to_f32() + 0.5) * step
+        let (half, mid) = drop_edge(at)
+        let full = at >= surface
+        let body = ink(if full { if at < 0.72 { 0xd8152d } else { 0xae0d24 } } else { 0x3a171e }, 1.0)
+        let top = y + i.to_f32() * step * size
+        let high = step * size
+        let left = mid - half
+        let right = mid + half
+        let dy = at - 0.715
+        let hub = chord(0.11, dy)
+        if hub > 0.0 {
+            slab(mut v, x + left * size, top, (mid - hub - left) * size, high, body)
+            slab(mut v, x + (mid + hub) * size, top, (right - mid - hub) * size, high, body)
+        } else { slab(mut v, x + left * size, top, (right - left) * size, high, body) }
+        if dy > 0.025 && dy < 0.31 {
+            let from = mid + std.num.max(hub, 0.025)
+            slab(mut v, x + from * size, top, (mid + chord(0.31, dy) - from) * size, high, ink(if full { 0xff7a68 } else { 0x6b3038 }, 1.0))
+        }
+    }
+}

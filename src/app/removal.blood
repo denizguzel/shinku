@@ -1,0 +1,112 @@
+/// Delete mode: what Shinku may do to the folders that the user chooses, what it never does, and
+/// the confirmation that it waits for.
+namespace shinku
+
+/// Shinku only shows folders until the user turns delete mode on, and forgets that when it closes.
+@derive(Copy, Eq) pub enum DeleteMode { Off, Bin, Forever }
+
+/// What a removal was asked for: one folder, or the selection as it was then.
+@derive(Eq) pub enum Target {
+    Folder(u32)
+    Selection(Vec<u32>)
+}
+
+/// A first request. It confirms a second one only for the same target in the same mode.
+pub struct Confirmation {
+    target: Target
+    mode: DeleteMode
+    /// Seconds until the second request counts, so that a double click never deletes for good.
+    wait: f32
+}
+
+pub struct RemovalState {
+    mode: DeleteMode = .Off
+    confirmation: Option<Confirmation> = .None
+    /// The user's folder and the program's place. Neither they nor anything above them may go.
+    home: str = ""
+    own: str = ""
+    /// Bytes removed in this run.
+    removed_bytes: u64 = 0
+}
+
+fn RemovalState.cancel_confirmation(mut r: RemovalState) { r.confirmation = .None }
+
+/// A request to remove `target`. True when an earlier one for exactly this target still stands and
+/// its wait is over. Otherwise this one stands from now on.
+fn RemovalState.confirm(mut r: RemovalState, move target: Target) -> bool {
+    if r.confirmation is .Some(c) {
+        if c.mode == r.mode && c.target == target {
+            if c.wait > 0.0 { return false }
+            r.confirmation = .None
+            return true
+        }
+    }
+    r.confirmation = .Some(Confirmation { target: move target, mode: r.mode, wait: if r.mode == .Forever { 0.8 } else { 0.0 } })
+    false
+}
+
+/// Lets the wait pass. True while there was one.
+fn RemovalState.advance(mut r: RemovalState, dt: f32) -> bool {
+    if !(r.confirmation is .Some(c) && c.wait > 0.0) { return false }
+    let .Some(waiting) = std.mem.replace(mut r.confirmation, .None) else { return false }
+    waiting.wait -= dt
+    r.confirmation = .Some(move waiting)
+    true
+}
+
+/// Whether the next request for `target` removes it, once its wait is over.
+fn App.confirming(a: App, target: Target) -> bool {
+    if a.removal.confirmation is .Some(c) { return c.mode == a.removal.mode && c.target == target }
+    false
+}
+
+/// What the system calls the place for removed files.
+fn bin_name() -> str { if std.os.target_os() == 2 { "Recycle Bin" } else { "Trash" } }
+
+/// Whether the folder gets a button or a check box to remove it.
+fn App.can_remove(a: App, node: u32) -> bool { a.removal.mode != .Off && a.disk.can_remove(node) && a.kept(node) == "" }
+
+/// Why the folder must stay, or nothing.
+fn App.kept(a: App, node: u32) -> str { keep_reason(a.disk.path(node), a.disk.identity(node), a.removal.mode == .Forever, a.removal.home, a.removal.own) }
+
+/// The rules for what may be removed. Delete mode and the reasons to keep a folder come on top.
+fn Disk.can_remove(d: Disk, node: u32) -> bool {
+    if node == 0 { return false }
+    let .Some(i) = d.item_at(node) else { return false }
+    let it = d.items[i]
+    it.matched && it.kind.removable() && d.is_dir(node) && d.reclaimable(node) > 0
+}
+
+/// What the scan saw at the node, to tell later that it is still the same folder.
+fn Disk.identity(d: Disk, node: u32) -> FolderId {
+    if d.item_at(node) is .Some(i) { d.items[i].identity } else { FolderId {} }
+}
+
+/// The warning that stands above the button that removes something.
+fn App.warning(a: App) -> str {
+    if a.removal.mode == .Forever { "Deleted for good. You cannot undo this." } else { "Goes to the ${bin_name()}. You can restore it there." }
+}
+
+fn App.on_removal(mut a: App, msg: RemovalMsg) {
+    match msg {
+        .Remove => a.remove_picked()
+        .RemoveSelected => a.remove_selected()
+        .ModePage => {
+            let open = a.panel.cover == .DeleteMode || a.panel.cover == .DeleteForever
+            a.panel.cover = if open { .None } else { .DeleteMode }
+        }
+        .AskForever => if a.removal.mode == .Bin && a.panel.cover == .DeleteMode { a.panel.cover = .DeleteForever }
+        .Allow(to) => a.allow(to)
+    }
+}
+
+/// Only the button below a warning changes the mode, so each step up needs the page that explains it.
+priv fn App.allow(mut a: App, to: DeleteMode) {
+    if !a.idle() && !a.reading() { return }
+    if to == .Bin && a.removal.mode == .Off && a.panel.cover != .DeleteMode { return }
+    if to == .Forever && (a.removal.mode == .Off || a.panel.cover != .DeleteForever) { return }
+    a.panel.note = ""
+    a.drop_selection()
+    a.removal.mode = to
+    a.panel.cover = .None
+}

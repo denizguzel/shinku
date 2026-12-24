@@ -1,0 +1,146 @@
+/// The Metal source of the 3D view. A sheet is a parallelogram: a cell or the plate of a level, both
+/// lying on a tilted plane. Links and markers draw the route of a file. `marks.blood` packs the numbers.
+namespace shinku
+
+priv const THREE_D_SOURCE: str = r#"
+static inline float3 shinku_rgb(uint hex) {
+    float3 c = float3((hex >> 16) & 255u, (hex >> 8) & 255u, hex & 255u) / 255.0f;
+    return select(pow((c + 0.055f) / 1.055f, float3(2.4f)), c / 12.92f, c <= float3(0.04045f));
+}
+
+static inline float shinku_in(float d, float aa) { return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f); }
+
+// Where a point is on a parallelogram (0..1 both ways), and how far inside it, in points.
+struct ShinkuSheet { float2 at; float2 size; float inside; };
+
+static inline ShinkuSheet shinku_sheet(float2 local, float2 box, float a, float b) {
+    float det = max(1.0f - abs(a * b), 0.05f);
+    float wide = max((box.x - abs(b) * box.y) / det, 0.001f);
+    float high = max(box.y - abs(a) * wide, 0.001f);
+    float2 d = local - float2(b < 0.0f ? -b * high : 0.0f, a < 0.0f ? -a * wide : 0.0f);
+    float turn = 1.0f - a * b;
+    ShinkuSheet s;
+    s.at = float2((d.x - b * d.y) / (wide * turn), (d.y - a * d.x) / (high * turn));
+    s.size = float2(wide, high);
+    float across = min(s.at.x, 1.0f - s.at.x) * wide * turn / sqrt(1.0f + b * b);
+    float along = min(s.at.y, 1.0f - s.at.y) * high * turn / sqrt(1.0f + a * a);
+    s.inside = min(across, along);
+    return s;
+}
+
+static inline float4 shinku_tile(ShinkuSheet s, float level, uint flags, float aa) {
+    bool branch = (flags & 1u) != 0u;
+    bool hot = (flags & 2u) != 0u;
+    bool big = (flags & 4u) != 0u;
+    bool inner = (flags & 8u) != 0u;
+    bool group = (flags & 16u) != 0u;
+    bool rest = (flags & 32u) != 0u;
+    bool dim = (flags & 64u) != 0u;
+    float3 col = shinku_rgb(rest ? 0x140f11u : inner ? 0x2a1a1fu : branch ? 0x2c151au : 0x21161au);
+    col *= 1.15f - 0.3f * s.at.y;
+    float surface = (1.0f - level - s.at.y) * s.size.y;
+    if (level > 0.0f && !group) {
+        float wet = shinku_in(surface, aa);
+        float3 liquid = mix(shinku_rgb(inner ? 0xa30f26u : 0x8a0a1fu), shinku_rgb(0x43030fu), clamp(-surface / max(s.size.y, 30.0f), 0.0f, 1.0f));
+        col = mix(col, liquid, wet);
+        col = mix(col, shinku_rgb(0xff6a5cu), shinku_in(abs(surface + 0.6f) - 0.6f, aa));
+    }
+    if (big) col = mix(shinku_rgb(0xff8a72u), shinku_rgb(0xe8303cu), s.at.y);
+    if (dim) col *= 0.55f;
+    if (hot) col = col * 1.35f + shinku_rgb(0x2a0a10u);
+    float line = hot ? 1.8f : branch ? 1.3f : 0.8f;
+    float3 edge = shinku_rgb(hot ? 0xf4eae4u : big ? 0xffe1d8u : branch ? 0xff6a5cu : 0x54343bu);
+    col = mix(col, edge, shinku_in(abs(s.inside - line * 0.5f) - line * 0.5f, aa));
+    return float4(col, shinku_in(-s.inside, aa) * (group && !hot ? 0.9f : 1.0f));
+}
+
+// The base of a level: a dark slab `thick` points deep.
+static inline float4 shinku_plate(float2 local, float2 box, float a, float b, float thick, float aa) {
+    float2 face_box = box - float2(0.0f, thick);
+    ShinkuSheet face = shinku_sheet(local, face_box, a, b);
+    ShinkuSheet low = shinku_sheet(local - float2(0.0f, thick), face_box, a, b);
+    ShinkuSheet mid = shinku_sheet(local - float2(0.0f, thick * 0.5f), face_box, a, b);
+    float top = shinku_in(-face.inside, aa);
+    float side = max(shinku_in(-low.inside, aa), shinku_in(-mid.inside, aa));
+    float3 col = shinku_rgb(0x170d11u) * (1.25f - 0.5f * clamp(face.at.y, 0.0f, 1.0f));
+    col = mix(col, shinku_rgb(0x6a3a42u), shinku_in(abs(face.inside - 0.6f) - 0.6f, aa));
+    float3 flank = mix(shinku_rgb(0x3a1119u), shinku_rgb(0x1c070cu), clamp(low.at.x, 0.0f, 1.0f));
+    return float4(mix(flank, col, top), max(top * 0.94f, side));
+}
+
+// A segment between two corners of the box, `pad` inside it.
+static inline float4 shinku_link(float2 local, float2 box, uint flags, float phase, float aa) {
+    float pad = 4.0f;
+    bool rising = (flags & 1u) != 0u;
+    bool faint = (flags & 2u) != 0u;
+    float2 from = float2(pad, rising ? box.y - pad : pad);
+    float2 to = float2(box.x - pad, rising ? pad : box.y - pad);
+    float2 along = to - from;
+    float len = max(length(along), 0.001f);
+    float t = clamp(dot(local - from, along) / (len * len), 0.0f, 1.0f);
+    float d = length(local - from - along * t);
+    if (faint) return float4(shinku_rgb(0x9a4a52u), shinku_in(d - 0.6f, aa) * 0.6f);
+    float dash = step(0.45f, fract(t * len / 12.0f - phase * 3.0f));
+    float3 col = mix(shinku_rgb(0xff5a4du), shinku_rgb(0xffe1d8u), dash);
+    float core = shinku_in(d - 1.1f, aa);
+    float glow = exp(-d / 1.8f) * 0.35f;
+    return float4(col, max(core, glow));
+}
+
+static inline float4 shinku_marker(float2 local, float2 box, float phase, float aa) {
+    float r = length(local - box * 0.5f);
+    float most = box.x * 0.5f;
+    float ring = shinku_in(abs(r - 5.5f) - 1.2f, aa);
+    float dot_ = shinku_in(r - 2.4f, aa);
+    float pulse = shinku_in(abs(r - mix(6.0f, most - 1.0f, phase)) - 0.8f, aa) * (1.0f - phase);
+    float back = shinku_in(r - 6.5f, aa) * 0.75f;
+    float3 col = mix(shinku_rgb(0x0b0809u), shinku_rgb(0xff6a5cu), max(ring, pulse));
+    col = mix(col, shinku_rgb(0xf4eae4u), dot_);
+    return float4(col, max(max(ring, dot_), max(pulse, back)));
+}
+
+fragment QuadFOut shinku_three_d_fs(
+    QuadVOut in [[stage_in]],
+    device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float aa = 0.5f / max(u.scale, 1.0f);
+    float cut = 1.0f;
+    if ((q.flags & 32u) != 0u) {
+        uint slot = q.flags >> 16u;
+        if (slot >= 16384u) discard_fragment();
+        cut = clip_coverage(clips[slot], pt, aa);
+    } else if (clip_reject(q.clip, pt)) {
+        discard_fragment();
+    }
+    float2 box = float2(q.rect.zw);
+    float2 local = pt - float2(q.rect.xy);
+    uint code = uint(float(q.radii.x) + 0.5f);
+    uint kind = code & 7u;
+    uint flags = code >> 3u;
+    float alpha = max(float(q.fill.a), 1e-4f);
+    float3 data = float3(q.fill.rgb) / alpha;
+    float phase = float(q.border.x) - 1.0f;
+    float4 c;
+    if (kind == 0u) {
+        ShinkuSheet s = shinku_sheet(local, box, data.y, data.z);
+        if (s.inside < -aa) discard_fragment();
+        c = shinku_tile(s, data.x, flags, aa);
+    } else if (kind == 1u) {
+        c = shinku_plate(local, box, data.y, data.z, float(q.second_ink.r), aa);
+    } else if (kind == 2u) {
+        c = shinku_link(local, box, flags, phase, aa);
+    } else {
+        c = shinku_marker(local, box, phase, aa);
+    }
+    float out_a = c.a * alpha * cut;
+    if (out_a <= 0.001f) discard_fragment();
+    float4 out = float4(c.rgb * out_a, out_a);
+    out.rgb = ign_dither_srgb(in.pos.xy, out);
+    return quad_over(out);
+}
+"#

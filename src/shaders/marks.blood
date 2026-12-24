@@ -1,0 +1,119 @@
+/// Loads the shaders into the window and packs what each mark tells them. Only macOS has them.
+namespace shinku
+
+pub const FILL: u32 = 1
+pub const HALO: u32 = 2
+pub const THREE_D: u32 = 3
+
+/// How far the light around a cell goes.
+pub const REACH: f32 = 24.0
+
+/// The shaders cannot hold a growing clock, so every motion in them repeats after this many seconds.
+priv const PERIOD: f32 = 4.0
+
+extern service Skin {
+    @target(os: "macos") fn register(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material";
+}
+
+priv fn load(host: u64, slot: u32, source: str, entry: str) -> bool needs { Skin } {
+    if std.os.target_os() != 1 { return false }
+    let code = std.bytes.of_str(source)
+    let name = std.bytes.of_str(entry)
+    Skin.register(host, slot, code.view_of(), name.view_of()) == slot
+}
+
+/// The shaders of the flat map. Without them it falls back to flat boxes.
+pub fn dress(sh: ui.Window) -> bool needs { Skin } {
+    if std.os.target_os() != 1 { return false }
+    let host = sh.core.host_handle()
+    let cells = load(host, FILL, FILL_SOURCE, "shinku_fill_fs")
+    let glow = load(host, HALO, FILL_SOURCE, "shinku_halo_fs")
+    cells && glow
+}
+
+/// The shader of the 3D view, apart so that its failure leaves the flat map as it is.
+pub fn dress_three_d(sh: ui.Window) -> bool needs { Skin } {
+    if std.os.target_os() != 1 { return false }
+    load(sh.core.host_handle(), THREE_D, THREE_D_SOURCE, "shinku_three_d_fs")
+}
+
+/// A time within the period, as `border_w`, which has to be at least 1.
+priv fn beat(time: f32) -> f32 {
+    let turns = time / PERIOD
+    1.0 + (turns - std.f32.floor(turns))
+}
+
+/// Raw numbers in the channels of a colour. They arrive multiplied by `alpha`.
+priv fn data(r: f32, g: f32, b: f32, alpha: f32) -> ui.Color { ui.Color { r, g, b, a: alpha } }
+
+/// What `shinku_fill_fs` draws: a cell, a bar or the drop.
+priv const AS_CELL: u32 = 0
+priv const AS_BAR: u32 = 1
+priv const AS_DROP: u32 = 2
+
+priv fn fill_quad(at: ui.Rect, code: u32, fill: ui.Color, more: ui.Color, time: f32) -> ui.PaintRect {
+    ui.PaintRect { at, radius: code.to_f32(), fill, border_w: beat(time), border_color: more, material: FILL }
+}
+
+pub fn fill_mark(c: Cell, r: ui.Rect, alpha: f32, hot: bool, picked: bool, time: f32) -> ui.PaintRect {
+    let flags: u32 = (if hot { 1u32 } else { 0 }) | (if picked { 2u32 } else { 0 }) | (if c.group { 4u32 } else { 0 })
+        | (if c.node == REST { 8u32 } else { 0 }) | (if c.depth > 0 { 16u32 } else { 0 })
+    let level = if c.group { 0.0 } else { std.num.clamp(c.liquid.level, 0.0, 1.0) }
+    let code = AS_CELL + 4 * flags + 256 * (c.outer % 8)
+    fill_quad(r, code, data(level, c.liquid.wave[0], c.liquid.wave[1], std.num.clamp(alpha, 0.001, 1.0)), data(c.liquid.wave[2], c.liquid.roughness, c.liquid.contact, 1.0), time)
+}
+
+pub fn halo_mark(r: ui.Rect, strength: f32, white: bool) -> ui.PaintRect {
+    let at = ui.Rect.new(r.x - REACH, r.y - REACH, r.w + 2.0 * REACH, r.h + 2.0 * REACH)
+    let tone: f32 = if white { 1.0 } else { 0.0 }
+    ui.PaintRect { at, radius: REACH, fill: data(std.num.clamp(strength, 0.0, 1.0), tone, 0.0, 1.0), material: HALO }
+}
+
+pub fn category_mark(b: Bar, k: Kind, w: f32, dim: f32, time: f32) -> ui.PaintRect {
+    // Rows move out of step with each other.
+    let shifted = time + k.ix().to_f32() * 0.37
+    fill_quad(ui.Rect.new(0.0, 0.0, w, 29.0), AS_BAR, data(b.share, 0.0, 0.0, std.num.clamp(dim, 0.001, 1.0)), data(0.0, b.roughness, b.contact, 1.0), shifted)
+}
+
+/// The brand drop, filled from the bottom to `share`.
+pub fn drop_mark(r: ui.Rect, share: f32, time: f32) -> ui.PaintRect {
+    fill_quad(r, AS_DROP, data(std.num.clamp(share, 0.0, 1.0), 0.0, 0.0, 1.0), data(0.0, 0.0, 0.0, 1.0), time)
+}
+
+priv fn three_d_quad(at: ui.Rect, code: u32, fill: ui.Color, depth: f32, phase: f32) -> ui.PaintRect {
+    ui.PaintRect { at, radius: code.to_f32(), fill, border_w: 1.0 + phase, border_color: data(depth, 0.0, 0.0, 1.0), material: THREE_D }
+}
+
+/// The parallelogram whose corners are the flat rect `r` on plane `m`.
+priv fn sheet_box(m: P, r: ui.Rect) -> ui.Rect {
+    let (x, y) = m.spot(r.x / m.w, r.y / m.h)
+    let u = r.w / m.w * m.u
+    let v = r.h / m.h * m.v
+    ui.Rect.new(x + std.num.min(0.0, m.b * v), y + std.num.min(0.0, m.a * u), u + (m.b * v).abs(), v + (m.a * u).abs())
+}
+
+/// A cell lying on a plane, filled to `level` from its near edge.
+priv fn tile_mark(m: P, r: ui.Rect, level: f32, flags: u32, alpha: f32) -> ui.PaintRect {
+    three_d_quad(sheet_box(m, r), 8 * flags, data(level, m.a, m.b, alpha), 0.0, 0.0)
+}
+
+/// The slab under the cells of a level.
+priv fn plate_mark(m: P, depth: f32, alpha: f32) -> ui.PaintRect {
+    let at = sheet_box(m, ui.Rect.new(0.0, 0.0, m.w, m.h))
+    three_d_quad(ui.Rect.new(at.x, at.y, at.w, at.h + depth), 1, data(0.0, m.a, m.b, alpha), depth, 0.0)
+}
+
+/// A line from one point to another: moving dashes, or `faint` and still.
+priv fn link_mark(from: (f32, f32), to: (f32, f32), faint: bool, alpha: f32, phase: f32) -> ui.PaintRect {
+    let pad: f32 = 4.0
+    let at = ui.Rect.new(std.num.min(from.0, to.0) - pad, std.num.min(from.1, to.1) - pad, (to.0 - from.0).abs() + 2.0 * pad, (to.1 - from.1).abs() + 2.0 * pad)
+    let rising = (to.0 - from.0) * (to.1 - from.1) < 0.0
+    // The dashes run from the left end, so turn them when the route goes to the left.
+    let run = if to.0 < from.0 { 1.0 - phase } else { phase }
+    three_d_quad(at, 2 + 8 * ((if rising { 1u32 } else { 0 }) | (if faint { 2u32 } else { 0 })), data(0.0, 0.0, 0.0, alpha), 0.0, run)
+}
+
+/// A pulsing ring around a point of the route.
+priv fn marker_mark(x: f32, y: f32, alpha: f32, phase: f32) -> ui.PaintRect {
+    three_d_quad(ui.Rect.new(x - 13.0, y - 13.0, 26.0, 26.0), 3, data(0.0, 0.0, 0.0, alpha), 0.0, phase)
+}

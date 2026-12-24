@@ -1,0 +1,104 @@
+/// The categories of what can go.
+namespace shinku
+
+/// The order is the index into the sums, the bit masks and the bars.
+@derive(Copy, Eq) pub enum Kind {
+    Node, Rust, Web, Python, Dotnet, Go, Java, Flutter, Cpp, Engine, Builds, Terraform, Packages, Xcode, Models
+    Editors, Browsers, Games, Shaders, Offline, Caches, Unknown, Updates, Logs, Temp, Trash, Tree
+}
+
+pub const KIND_COUNT: u64 = 27
+
+pub const KINDS: [Kind; 27] = [
+    Kind.Node, Kind.Rust, Kind.Web, Kind.Python, Kind.Dotnet, Kind.Go, Kind.Java, Kind.Flutter, Kind.Cpp, Kind.Engine, Kind.Builds, Kind.Terraform, Kind.Packages, Kind.Xcode
+    Kind.Models, Kind.Editors, Kind.Browsers, Kind.Games, Kind.Shaders, Kind.Offline, Kind.Caches, Kind.Unknown, Kind.Updates, Kind.Logs, Kind.Temp, Kind.Trash, Kind.Tree
+]
+
+pub fn Kind.ix(k: Kind) -> u64 {
+    for i in 0..KINDS.len { if KINDS[i] == k { return i } }
+    0
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Node => "node_modules"
+        .Rust => "Rust builds"
+        .Web => "Web builds"
+        .Python => "Python envs"
+        .Dotnet => ".NET builds"
+        .Go => "Go caches"
+        .Java => "Java builds"
+        .Flutter => "Flutter builds"
+        .Cpp => "CMake builds"
+        .Engine => "Game engines"
+        .Builds => "Other builds"
+        .Terraform => "Terraform"
+        .Packages => "Package downloads"
+        .Xcode => "Xcode"
+        .Models => "AI models"
+        .Editors => "Editors and IDEs"
+        .Browsers => "Browsers"
+        .Games => "Game launchers"
+        .Shaders => "Shader caches"
+        .Offline => "Offline media"
+        .Caches => "App caches"
+        .Unknown => "Unknown caches"
+        .Updates => "Installers and updates"
+        .Logs => "Logs and crash reports"
+        .Temp => "Temporary files"
+        .Trash => "Trash"
+        .Tree => "Git worktrees"
+    }
+}
+
+/// What brings the folder back, as told to the user.
+pub fn Kind.remedy(k: Kind) -> str {
+    match k {
+        .Node => "Run npm install to get it back"
+        .Rust => "Run cargo build to get it back"
+        .Web => "The next build brings it back"
+        .Python => "A new venv brings it back"
+        .Dotnet => "Run dotnet build to get it back"
+        .Go => "Run go build to get it back"
+        .Java => "The next build brings it back"
+        .Flutter => "Run flutter build to get it back"
+        .Cpp => "Run cmake to get it back"
+        .Engine => "The engine builds it again, which can take long"
+        .Builds => "The next build brings it back"
+        .Terraform => "Run terraform init to get it back"
+        .Packages => "The next install brings it back"
+        .Xcode => "The next build brings it back"
+        .Models => "A new download brings it back"
+        .Editors => "The editor makes it again"
+        .Browsers => "Pages load it again"
+        .Games => "The launcher downloads it again"
+        .Shaders => "Games and apps compile it again"
+        .Offline => "The app must download it again"
+        .Caches => "The app creates it again when needed"
+        .Unknown => "In a cache folder, but Shinku does not know it. Look inside first"
+        .Updates => "Only needed until the update is installed"
+        .Logs => "Only needed to look into a problem"
+        .Temp => "Left behind for a week or longer"
+        .Trash => "Takes space until you empty the Trash"
+        .Tree => "Look for local changes and a pull request"
+    }
+}
+
+/// The project around the folder says when it was last used.
+pub fn Kind.in_project(k: Kind) -> bool {
+    match k {
+        .Node | .Rust | .Web | .Python | .Dotnet | .Java | .Flutter | .Cpp | .Engine | .Builds | .Terraform => true
+        _ => false
+    }
+}
+
+/// Many apps share the category, so it can be listed per app.
+pub fn Kind.by_app(k: Kind) -> bool {
+    match k {
+        .Packages | .Models | .Editors | .Browsers | .Games | .Shaders | .Offline | .Caches | .Unknown | .Updates | .Logs => true
+        _ => false
+    }
+}
+
+/// Shinku can remove it. The Trash is only emptied, and worktrees are only reviewed.
+pub fn Kind.removable(k: Kind) -> bool { k != .Trash && k != .Tree }

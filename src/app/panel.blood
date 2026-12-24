@@ -1,0 +1,40 @@
+/// The panel on the right: what covers it, and the message below its list.
+namespace shinku
+
+/// A page that takes the place of the panel's lists.
+@derive(Copy, Eq) pub enum Cover {
+    None
+    /// The folders that could not be read.
+    Unreadable
+    /// What delete mode is, and the warning before deleting for good.
+    DeleteMode
+    DeleteForever
+}
+
+pub struct Panel {
+    cover: Cover = .None
+    /// The outcome of the last removal, or why there was none.
+    note: str = ""
+    /// In 3D, list the folders to review instead of the largest files.
+    folders_in_3d: bool = false
+}
+
+/// Most messages close the cover on the way. Going back closes it and does nothing else.
+fn App.cover_swallows(mut a: App, msg: Msg) -> bool {
+    if a.panel.cover == .None { return false }
+    if msg == .Back {
+        a.panel.cover = .None
+        return true
+    }
+    if !(a.panel.cover.stays_for(msg)) { a.panel.cover = .None }
+    false
+}
+
+priv fn Cover.stays_for(c: Cover, msg: Msg) -> bool {
+    match msg {
+        .Map(.Hover { .. }) | .Map(.Leave) | .List(.TouchCategory { .. }) | .Folder(.CopyPath) | .Update(.Press) => true
+        .Removal(.ModePage) | .Removal(.AskForever) | .Removal(.Allow(_)) => c == .DeleteMode || c == .DeleteForever
+        .Scan(.Unreadable) | .Scan(.ShowUnreadable(_)) | .Folder(.Open) => c == .Unreadable
+        _ => false
+    }
+}

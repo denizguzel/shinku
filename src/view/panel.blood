@@ -1,0 +1,87 @@
+/// The panel on the right: how much could go, the filters, and what is picked or listed.
+namespace shinku
+
+priv const PANEL_PAD: f32 = 22.0
+priv const PANEL_INNER: f32 = PANEL_W - 2.0 * PANEL_PAD
+
+priv fn panel(a: App, mut v: ui.View<Msg>) {
+    // On Windows the caption buttons above already give the top its room.
+    let top: f32 = if std.os.target_os() == 2 { 4.0 } else { 18.0 }
+    let pad = ui.Insets { left: PANEL_PAD, top, right: PANEL_PAD, bottom: 18.0 }
+    v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, pad }) { mut v =>
+        summary(a, mut v, PANEL_INNER)
+        gap(mut v, "summaryGap", 8.0)
+        space_bar(a, mut v, PANEL_INNER)
+        gap(mut v, "barGap", 14.0)
+        panel_body(a, mut v, PANEL_INNER)
+    }
+}
+
+/// The lists that cover the panel come first.
+priv fn panel_body(a: App, mut v: ui.View<Msg>, w: f32) {
+    if a.panel.cover == .DeleteMode || a.panel.cover == .DeleteForever { removal_panel(a, mut v, w) }
+    else if a.reading() {
+        v.scroll("scanKinds", ui.Box { w: .Fixed(w), h: .Fill }) { mut v => category_rows(a, mut v, w) }
+    }
+    else if a.panel.cover == .Unreadable { unreadable_list(a, mut v, w) }
+    else if a.reviewing() { selection_review(a, mut v, w) }
+    else { browse_panel(a, mut v, w) }
+}
+
+priv fn browse_panel(a: App, mut v: ui.View<Msg>, w: f32) {
+    let worktrees = a.list.filters.worktrees
+    v.row("source", ui.Box { w: .Fixed(w), h: .Fixed(28.0), gap: 5.0 }) { mut v =>
+        let half = (w - 5.0) / 2.0
+        small_button(mut v, "cleanup", "Cleanup", half, 28.0, !worktrees, .List(.Worktrees(false)))
+        small_button(mut v, "trees", "Worktrees  ${a.disk.worktrees.len()}", half, 28.0, worktrees, .List(.Worktrees(true)))
+    }
+    gap(mut v, "sourceGap", 10.0)
+    size_filter(a, mut v, w)
+    age_filter(a, mut v, w)
+    if worktrees { worktree_info(a, mut v, w) } else { category_section(a, mut v, w) }
+    // The list of apps fills the panel by itself. Otherwise what follows sits at the bottom.
+    if a.list.filters.app_kind().is_none() { v.space() }
+    if a.picked().is_some() { card(a, mut v, w) }
+    else if a.three_d.is_open() && !a.panel.folders_in_3d && !worktrees { largest_files_list(a, mut v, w) }
+    else {
+        if a.three_d.is_open() && !worktrees {
+            small_button(mut v, "files", "Largest files", w, 24.0, false, .ThreeD(.SwapList))
+            gap(mut v, "filesGap", 8.0)
+        }
+        item_list(a, mut v, w)
+    }
+}
+
+/// How much is under review, with the drop that shows its share of this folder.
+priv fn summary(a: App, mut v: ui.View<Msg>, w: f32) {
+    let drop: f32 = if a.window.h < 720.0 { 69.0 } else { 88.0 }
+    v.row("summary", ui.Box { w: .Fixed(w), align: .Center }) { mut v =>
+        v.col("numbers", ui.Box { w: .Fixed(w - drop) }) { mut v => totals(a, mut v) }
+        if a.three_d.enabled || std.os.target_os() != 1 { summary_drop(a, mut v, drop) }
+    }
+}
+
+priv fn totals(a: App, mut v: ui.View<Msg>) {
+    let count = a.list.results.len()
+    let noun = if a.list.filters.worktrees { "worktree" } else { "folder" }
+    let plural = if count == 1 { "" } else { "s" }
+    let lead = if a.reading() { "Reading ${count_text(a.disk.files)} files" } else { "${count_text(count)} $noun$plural to review" }
+    say(mut v, "lead", lead, 13.0, ui.FACE_MEDIUM, 0.72)
+    let size: f32 = if a.looks.total >= 1.0e11 { 36.0 } else { 41.0 }
+    let style = v.style(ui.Style { font: ui.Font.sized(size, SERIF), color: .Some(ink(mood(a, BONE, 0xffb9ae, 0xff6f63), 1.0)) })
+    v.text("total", size_text(a.looks.total.to_u64()), style)
+    if std.os.target_os() == 2 { say(mut v, "sizeBasis", "Size on disk · hard links counted once", 12.0, ui.FACE_REGULAR, 0.72) }
+}
+
+priv fn summary_drop(a: App, mut v: ui.View<Msg>, size: f32) {
+    let tall = size * 1.145
+    let whole = std.num.max(a.disk.bytes(a.map.focus).to_f64(), 1.0)
+    let share = std.num.clamp(a.looks.total / whole, 0.0, 1.0).to_f32()
+    v.stack("drop", ui.Box.fixed(size, tall)) { mut v =>
+        if std.os.target_os() != 1 { flat_drop(mut v, 0.0, 0.0, size, share) }
+        else {
+            let time = if a.three_d.is_open() { a.three_d.clock } else { a.looks.time }
+            let _ = v.paint_rect(drop_mark(ui.Rect.new(0.0, 0.0, size, tall), share, time))
+        }
+    }
+}

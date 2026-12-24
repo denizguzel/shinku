@@ -1,0 +1,93 @@
+/// Fixtures that the other test files share.
+namespace shinku
+
+/// A scanned folder `id` with loose files of `loose` bytes and, when `child` is not NONE, one subfolder.
+priv fn one(id: u32, child: u32, loose: u64) -> Batch {
+    let batch = Batch.new()
+    let end: u32 = 0
+    if child != NONE {
+        let name = "f$child"
+        batch.add_child(child, std.bytes.of_str(name).view_of(), true, 0, 0)
+        end = 1
+    }
+    batch.folders.push(ListedFolder { id, small_bytes: loose, files: 1, changed: 0, markers: 0, children: Span { end: end } })
+    batch
+}
+
+/// Large enough for a file to get a node of its own.
+priv const FILE: u64 = 2_000_000
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(folder)?
+    let data: Vec<u8> = []
+    for _ in 0..FILE { data.push(7) }
+    std.sys.Fs.write(path, data)?
+}
+
+/// A real scan of a temporary folder. Temporary folders are hidden, and hidden
+/// folders normally hold no projects, so the root is made a project folder.
+priv fn read_disk(root: str) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Clock } {
+    let disk = Disk.new(root, seconds_now())
+    disk.nodes[0].role = .Projects
+    let scan = Scan.new()
+    scope {
+        let reader = fork { scan.run(root) }
+        loop {
+            let .Some(batch) = scan.next() else { break }
+            disk.merge(move batch)
+        }
+        reader.join()
+    }
+    (move scan).close()
+    disk.finish()
+    disk
+}
+
+/// An app with one 5 MB build folder, `/x/f1`, already picked, and deleting to the bin allowed.
+priv fn with_item(kind: Kind) -> App {
+    let disk = Disk.new("/x", 0)
+    disk.merge(one(0, 1, 0))
+    disk.merge(one(1, NONE, 5_000_000))
+    disk.add_item(Item { node: 1, kind })
+    disk.measure(Filters {}, 0)
+    let a = App.new("/x", move disk)
+    a.choice = .Folder(1)
+    a.removal.mode = .Bin
+    move a
+}
+
+/// Picks a folder, or nothing, without any message.
+priv fn choose(mut a: App, picked: Option<u32>) {
+    a.choice = if picked is .Some(node) { .Folder(node) } else { .Nothing }
+}
+
+/// Whether a first request to remove something still stands.
+priv fn confirmation_pending(a: App) -> bool { a.removal.confirmation.is_some() }
+
+priv fn test_action(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.act(msg)
+    cmds
+}
+
+/// Five build folders, nodes 2..6, of 5 to 25 MB and 60 to 300 days of age, in a 900x640 window.
+priv fn project_folders() -> App {
+    let disk = Disk.new("/x", 400 * 86400)
+    disk.merge(one(0, 1, 200_000_000))
+    let batch = Batch.new()
+    for i in 2..7u32 {
+        let name = "project$i"
+        batch.add_child(i, std.bytes.of_str(name).view_of(), true, (i - 1).to_u64() * 5_000_000, i * 60 * 86400)
+    }
+    batch.folders.push(ListedFolder { id: 1, changed: 0, markers: 0, children: Span { end: 5 } })
+    disk.merge(move batch)
+    for i in 2..7u32 {
+        let kind: Kind = if i == 6 { .Python } else if i == 4 { .Rust } else { .Node }
+        disk.add_item(Item { node: i, kind })
+    }
+    let a = App.new("/x", move disk)
+    a.removal.mode = .Bin
+    a.resize(900.0, 640.0)
+    a.scan_merged(false)
+    a
+}

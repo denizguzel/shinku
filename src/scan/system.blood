@@ -1,0 +1,17 @@
+/// The system calls of the scan that the standard library does not have.
+namespace shinku
+
+pub shareable extern service Folder {
+    @target(os: "windows") priv fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    @target(os: "windows") priv fn open_dir(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template_handle: u64) -> u64 = "CreateFileW"
+    @target(os: "windows") priv fn file_info(handle: u64, kind: u32, mut out: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx"
+    @target(os: "windows") priv fn close_dir(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") priv fn packed_size(@ptr path: [u16], mut high: u32) -> u32 = "GetCompressedFileSizeW"
+    @target(os: "windows") priv fn last_error() -> u32 = "GetLastError"
+    @target(os: "windows") priv fn resource_find(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    @target(os: "windows") priv fn resource_size(module: u64, found: u64) -> u32 = "SizeofResource"
+    @target(os: "windows") priv fn resource_load(module: u64, found: u64) -> u64 = "LoadResource"
+    @target(os: "windows") priv fn resource_lock(loaded: u64) -> u64 = "LockResource"
+    @target(os: "windows") priv fn resource_copy(@ptr mut out: [u8], from: u64, size: u64) = "RtlMoveMemory"
+    @target(os: "macos") priv fn read_some(fd: i32, mut want: Want, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}

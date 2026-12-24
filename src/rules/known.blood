@@ -1,0 +1,390 @@
+/// The table of folders that Shinku knows by where they are.
+namespace shinku
+
+/// path | kind | app | note
+///
+/// The path is the end of the path of a folder, in lower case. A `*` stands for any text in one name,
+/// and a leading `/` for the root of a drive or file system. The longest path that fits wins. Without
+/// an app, the path has to name it. The note is shown instead of what the kind says.
+///
+/// `beside` after the kind asks for a file next to the folder, in a folder where projects can be.
+/// `keep` leaves a folder alone and lets Shinku look inside it.
+///
+/// Only list what an app makes or downloads again by itself. Profiles, saved games, messages, offline
+/// databases (IndexedDB, Local Storage), local history and login data never belong here.
+priv const KNOWN: str = """
+# Browsers. The cache folders that every Chromium app has are at the end.
+optguideondevicemodel | app | | The AI model of the browser. It downloads it again when needed
+component_crx_cache | app | | The browser downloads it again
+extensions_crx_cache | app | | Installed extensions stay
+service worker/scriptcache | app | |
+firefox/profiles/*/cache2 | browser | Firefox |
+firefox/profiles/*/startupcache | browser | Firefox |
+zen/profiles/*/cache2 | browser | Zen |
+zen/profiles/*/startupcache | browser | Zen |
+librewolf/profiles/*/cache2 | browser | LibreWolf |
+librewolf/profiles/*/startupcache | browser | LibreWolf |
+.cache/mozilla | browser | Firefox |
+.cache/bravesoftware | browser | Brave |
+.cache/google | keep
+.cache/google/chrome* | browser | Chrome |
+library/caches/mozilla | browser | Firefox |
+library/caches/firefox | browser | Firefox |
+library/caches/bravesoftware | browser | Brave |
+library/caches/google | keep
+library/caches/google/chrome* | browser | Chrome |
+library/caches/com.google.chrome* | browser | Chrome |
+library/caches/com.apple.safari* | browser | Safari |
+library/caches/company.thebrowser.browser | browser | Arc |
+library/caches/com.operasoftware.opera* | browser | Opera |
+
+# Shader caches of the graphics drivers.
+appdata/local/d3dscache | shader | DirectX |
+appdata/local/nvidia/dxcache | shader | NVIDIA |
+appdata/local/nvidia/glcache | shader | NVIDIA |
+appdata/local/nvidia/optixcache | shader | NVIDIA |
+appdata/locallow/nvidia/dxcache | shader | NVIDIA |
+appdata/locallow/nvidia/perdriverversion/dxcache | shader | NVIDIA |
+appdata/roaming/nvidia/computecache | shader | NVIDIA |
+nvidia corporation/nv_cache | shader | NVIDIA |
+.nv/computecache | shader | NVIDIA |
+.nv/glcache | shader | NVIDIA |
+.cache/nvidia | shader | NVIDIA |
+appdata/local/amd/dxcache | shader | AMD |
+appdata/local/amd/dxccache | shader | AMD |
+appdata/local/amd/vkcache | shader | AMD |
+appdata/locallow/intel/shadercache | shader | Intel |
+.cache/mesa_shader_cache* | shader | Mesa |
+steamapps/shadercache | shader | Steam |
+
+# Game launchers.
+steam/htmlcache | game | Steam | Steam loads it again. You may have to sign in to its web pages
+steam/config/htmlcache | game | Steam | Steam loads it again. You may have to sign in to its web pages
+steam/appcache/httpcache | game | Steam |
+steam/appcache/librarycache | game | Steam | Steam downloads the pictures of your library again
+steam/depotcache | game | Steam |
+steamapps/downloading | game | Steam | Unfinished downloads start again
+steamapps/temp | game | Steam |
+steam/logs | log | Steam |
+steam/dumps | log | Steam |
+epicgameslauncher/saved/webcache* | game | Epic Games |
+epicgameslauncher/saved/logs | log | Epic Games |
+library/caches/com.epicgames.epicgameslauncher/webcache* | game | Epic Games |
+launcher/vaultcache | game | Epic Games | Projects stay. The launcher downloads the content again
+com.epicgames.eglv2/logs | log | Epic Games |
+epic games/eosoverlay/browsercache | game | Epic Games |
+ubisoft game launcher/cache | game | Ubisoft Connect |
+electronic arts/ea desktop/cache | game | EA app |
+gog.com/galaxy/webcache | game | GOG Galaxy |
+.minecraft/webcache* | game | Minecraft |
+.minecraft/logs | log | Minecraft |
+.minecraft/crash-reports | log | Minecraft |
+
+# Game engines.
+unrealengine/common/zen/data | engine | Unreal Engine | Close the editor first. It builds the data again, which can take long
+unrealengine/common/deriveddatacache | engine | Unreal Engine |
+unrealengine/*/deriveddatacache | engine | Unreal Engine |
+unrealengine/*/saved/logs | log | Unreal Engine |
+intermediate | engine beside uproject | Unreal Engine |
+deriveddatacache | engine beside uproject | Unreal Engine |
+library | engine beside unity | Unity | Unity imports the project again, which can take long
+temp | engine beside unity | Unity |
+unity/cache/upm | engine | Unity | Unity downloads the packages again
+unity/caches/gicache | engine | Unity |
+.godot | engine beside godot | Godot |
+.import | engine beside godot | Godot |
+
+# Editors and IDEs. The local history of JetBrains is next to its caches, so only the caches go.
+cachedextensionvsixs | editor | | Downloaded extensions. Installed ones stay
+cachedprofilesdata | editor | |
+.vscode-server/data/cachedextensionvsixs | editor | VS Code Server | Downloaded extensions. Installed ones stay
+appdata/local/jetbrains/*/caches | editor | JetBrains |
+appdata/local/jetbrains/*/index | editor | JetBrains |
+appdata/local/jetbrains/*/log | log | JetBrains |
+.cache/jetbrains | keep
+.cache/jetbrains/*/caches | editor | JetBrains |
+.cache/jetbrains/*/index | editor | JetBrains |
+.cache/jetbrains/*/log | log | JetBrains |
+library/caches/jetbrains | keep
+library/caches/jetbrains/*/caches | editor | JetBrains |
+library/caches/jetbrains/*/index | editor | JetBrains |
+appdata/local/google/androidstudio*/caches | editor | Android Studio |
+appdata/local/google/androidstudio*/index | editor | Android Studio |
+.cache/google/androidstudio*/caches | editor | Android Studio |
+.cache/google/androidstudio*/index | editor | Android Studio |
+library/caches/google/androidstudio*/caches | editor | Android Studio |
+library/caches/google/androidstudio*/index | editor | Android Studio |
+microsoft/visualstudio/*/componentmodelcache | editor | Visual Studio |
+
+# Package managers.
+.nuget/packages | package | NuGet |
+appdata/local/nuget/v3-cache | package | NuGet |
+npm-cache/_cacache | package | npm |
+.npm/_cacache | package | npm |
+.npm/_npx | package | npm |
+npm-cache/_npx | package | npm |
+pnpm/store | package | pnpm |
+.pnpm-store | package | pnpm |
+.cache/pnpm | package | pnpm |
+library/caches/pnpm | package | pnpm |
+appdata/local/pnpm-cache | package | pnpm |
+appdata/local/yarn/cache | package | Yarn |
+.cache/yarn | package | Yarn |
+library/caches/yarn | package | Yarn |
+.yarn/berry/cache | package | Yarn |
+.bun/install/cache | package | Bun |
+appdata/local/deno/npm | package | Deno |
+appdata/local/deno/remote | package | Deno |
+appdata/local/deno/gen | package | Deno |
+.cache/deno | keep
+.cache/deno/npm | package | Deno |
+.cache/deno/remote | package | Deno |
+.cache/deno/gen | package | Deno |
+library/caches/deno | keep
+library/caches/deno/npm | package | Deno |
+library/caches/deno/remote | package | Deno |
+library/caches/deno/gen | package | Deno |
+appdata/local/pip/cache | package | pip |
+.cache/pip | package | pip |
+library/caches/pip | package | pip |
+appdata/local/uv/cache | package | uv |
+.cache/uv | package | uv |
+library/caches/uv | package | uv |
+appdata/local/pypoetry/cache/cache | package | Poetry |
+appdata/local/pypoetry/cache/artifacts | package | Poetry |
+.cache/pypoetry | keep
+.cache/pypoetry/cache | package | Poetry |
+.cache/pypoetry/artifacts | package | Poetry |
+library/caches/pypoetry | keep
+library/caches/pypoetry/cache | package | Poetry |
+library/caches/pypoetry/artifacts | package | Poetry |
+.cargo/registry | package | Cargo |
+.cargo/git | package | Cargo |
+.pub-cache/hosted | package | Pub |
+.pub-cache/git | package | Pub |
+appdata/local/pub/cache/hosted | package | Pub |
+appdata/local/pub/cache/git | package | Pub |
+library/caches/homebrew | package | Homebrew |
+.cache/homebrew | package | Homebrew |
+.cache/node-gyp | package | node-gyp |
+library/caches/node-gyp | package | node-gyp |
+appdata/local/node-gyp/cache | package | node-gyp |
+appdata/local/ms-playwright | package | Playwright | Test browsers. Run playwright install to get it back
+.cache/ms-playwright | package | Playwright | Test browsers. Run playwright install to get it back
+library/caches/ms-playwright | package | Playwright | Test browsers. Run playwright install to get it back
+.cache/puppeteer | package | Puppeteer | Test browsers. The next install brings it back
+appdata/local/cypress/cache | package | Cypress | Run cypress install to get it back
+.cache/cypress | package | Cypress | Run cypress install to get it back
+library/caches/cypress | package | Cypress | Run cypress install to get it back
+appdata/local/electron/cache | package | Electron |
+.cache/electron | package | Electron |
+library/caches/electron | package | Electron |
+appdata/local/electron-builder/cache | package | Electron |
+.cache/electron-builder | package | Electron |
+library/caches/cocoapods | package | CocoaPods |
+library/caches/org.swift.swiftpm | package | SwiftPM |
+appdata/local/composer/files | package | Composer |
+appdata/local/composer/repo | package | Composer |
+appdata/local/composer/vcs | package | Composer |
+.cache/composer | package | Composer |
+library/caches/composer | package | Composer |
+.composer/cache | package | Composer |
+.ivy2/cache | package | Ivy |
+.sbt/boot | package | sbt |
+.cache/coursier | keep
+.cache/coursier/v1 | package | Coursier |
+library/caches/coursier | keep
+library/caches/coursier/v1 | package | Coursier |
+appdata/local/coursier/cache/v1 | package | Coursier |
+.hex/packages | package | Hex.pm |
+*conda3/pkgs | package | conda | Better with: conda clean --all
+miniforge3/pkgs | package | conda | Better with: conda clean --all
+micromamba/pkgs | package | conda | Better with: micromamba clean --all
+rattler/cache | package | pixi |
+node/corepack | package | Corepack |
+.cache/typescript | package | TypeScript |
+appdata/local/microsoft/typescript | package | TypeScript |
+.cache/prisma | package | Prisma |
+.cache/helm | package | Helm |
+library/caches/helm | package | Helm |
+.terraform.d/plugin-cache | package | Terraform |
+terraform.d/plugin-cache | package | Terraform |
+vcpkg/downloads | package | vcpkg |
+appdata/local/vcpkg/archives | package | vcpkg |
+.cache/vcpkg/archives | package | vcpkg |
+scoop/cache | package | Scoop |
+/var/cache/apt/archives | package | apt | Better with: sudo apt clean
+/var/cache/dnf | package | dnf | Better with: sudo dnf clean all
+/var/cache/libdnf5 | package | dnf | Better with: sudo dnf5 clean all
+/var/cache/pacman/pkg | package | pacman | Better with: sudo pacman -Sc
+/var/cache/zypp/packages | package | zypper | Better with: sudo zypper clean
+
+# Languages.
+appdata/local/go-build | go
+.cache/go-build | go
+library/caches/go-build | go
+go/pkg/mod | go
+.gradle/caches | java
+.gradle/wrapper/dists | java | | Gradle downloads the versions that projects ask for
+.gradle/daemon | log | Gradle |
+.m2/repository | java | | The next build brings it back, but not artifacts you installed by hand
+obj | dotnet beside csproj
+bin | dotnet beside csproj
+.vs | editor beside sln | Visual Studio | Open tabs and window layout of the project are forgotten
+vendor | build beside composer | | Run composer install to get it back
+_build | build beside mix | | Run mix compile to get it back
+deps | build beside mix | | Run mix deps.get to get it back
+.build | build beside swift | | Run swift build to get it back
+.stack-work | build beside haskell | | Run stack build to get it back
+dist-newstyle | build beside haskell | | Run cabal build to get it back
+.zig-cache | build beside zig | | Run zig build to get it back
+zig-cache | build beside zig | | Run zig build to get it back
+zig-out | build beside zig | | Run zig build to get it back
+target | java beside sbt | | Run sbt compile to get it back
+.cxx | cpp beside gradle | | The next build brings it back
+.vite | web beside package
+.expo | web beside package
+.astro | web beside package
+.docusaurus | web beside package
+.nyc_output | web beside package
+storybook-static | web beside package | | Run storybook build to get it back
+.cache/sccache | build | | The next builds bring it back and take longer
+mozilla/sccache/cache | build | | The next builds bring it back and take longer
+.cache/ccache | build | | The next builds bring it back and take longer
+.cache/bazel | build | | Run bazel build to get it back
+
+# Xcode.
+xcode/deriveddata | xcode
+xcode/* devicesupport | xcode | | Comes back when you connect the device
+coresimulator/caches | xcode
+
+# AI models.
+.ollama/models | model | Ollama | A new download brings it back, but not models that you made or imported
+.lmstudio/models | model | LM Studio | A new download brings it back, but not models that you made or imported
+.cache/lm-studio/models | model | LM Studio | A new download brings it back, but not models that you made or imported
+.cache/huggingface | keep
+.cache/huggingface/hub | model | Hugging Face |
+.cache/huggingface/xet | model | Hugging Face |
+.cache/huggingface/datasets | model | Hugging Face |
+.cache/torch | keep
+.cache/torch/hub | model | PyTorch |
+.cache/whisper | model | Whisper |
+.cache/llama.cpp | model | llama.cpp |
+appdata/local/llama.cpp | model | llama.cpp |
+appdata/local/hex/models | model | Hex |
+library/caches/llama.cpp | model | llama.cpp |
+
+# Music that can be downloaded again.
+packages/spotifyab.spotifymusic_*/localcache/spotify/data | offline | Spotify | Offline songs must be downloaded again
+appdata/local/spotify/data | offline | Spotify | Offline songs must be downloaded again
+appdata/local/spotify/storage | offline | Spotify | Offline songs must be downloaded again
+application support/spotify/persistentcache | offline | Spotify | Offline songs must be downloaded again
+.cache/spotify | offline | Spotify | Offline songs must be downloaded again
+
+# Everyday and creative apps.
+tdata/user_data*/media_cache | app | Telegram | Media stays in the cloud and loads again
+tdata/user_data*/cache | app | Telegram | Media stays in the cloud and loads again
+microsoft/teams/cache | app | Teams |
+.dropbox.cache | app | Dropbox |
+adobe/common/media cache files | app | Adobe | Premiere and After Effects make it again
+adobe/common/media cache | app | Adobe | Premiere and After Effects make it again
+adobe/common/peak files | app | Adobe | Premiere makes the waveforms again
+adobe/cameraraw/cache | app | Adobe |
+cacheclip | app | DaVinci Resolve | Resolve renders it again
+capcut/user data/cache | app | CapCut |
+plex media server/cache | app | Plex |
+plex media server/codecs | app | Plex |
+plex media server/updates | update | Plex |
+plex media server/logs | log | Plex |
+plex media server/crash reports | log | Plex |
+appdata/roaming/vlc/art | app | VLC |
+appdata/roaming/vlc/crashdump | log | VLC |
+appdata/local/microsoft/windows/explorer | app | Windows Explorer | Windows makes the thumbnails again
+appdata/local/microsoft/windows/inetcache | app | Windows |
+packages/*/ac/inetcache | app | |
+.var/app/*/cache | app | |
+.cache/fontconfig | app | Fonts |
+.cache/opencode | app | Opencode |
+.cache/starship | log | Starship |
+.cache/thumbnails | app | Thumbnails |
+
+# Installers and updates.
+nvidia app/updateframework/ota-artifacts | update | NVIDIA | Driver installers that NVIDIA App downloaded
+nvidia corporation/downloader | update | NVIDIA | Driver installers that were downloaded
+/nvidia | update | NVIDIA | Unpacked driver installers. The installed driver stays
+/amd | update | AMD | Unpacked driver installers. The installed driver stays
+appdata/local/*-updater | update | | The installer of the last update. The next update downloads more
+appdata/local/squirreltemp | update | |
+appdata/local/*/packages/squirreltemp | update | |
+appdata/local/*/packages/velopacktemp | update | |
+library/caches/*.shipit | update | |
+claude-data/claude_*/ssh-cli-cache | update | Claude |
+microsoft/edgeupdate/download | update | Edge |
+google/update/download | update | Chrome |
+itunes/iphone software updates | update | Apple devices | System software of an iPhone, downloaded again to restore it
+itunes/ipad software updates | update | Apple devices | System software of an iPad, downloaded again to restore it
+/windows/softwaredistribution/download | update | Windows | Better with Disk Cleanup, and not while Windows installs an update
+/windows/serviceprofiles/networkservice/appdata/local/microsoft/windows/deliveryoptimization/cache | update | Windows | Better with Disk Cleanup
+/windows.old | update | Windows | Better with Disk Cleanup. Windows cannot go back to the old version, and old files of yours can be in it
+/$$windows.~bt | update | Windows | Better with Disk Cleanup, and not while Windows installs an update
+/$$windows.~ws | update | Windows | Better with Disk Cleanup, and not while Windows installs an update
+
+# Logs and crash reports.
+appdata/local/crashdumps | log | Crash dumps |
+appdata/local/microsoft/windows/wer | log | Windows |
+/programdata/microsoft/windows/wer | log | Windows | Better with Disk Cleanup
+/windows/livekernelreports | log | Windows | Better with Disk Cleanup
+/windows/minidump | log | Windows | Better with Disk Cleanup
+/windows/logs/cbs | log | Windows | Windows writes new ones
+crashpad/reports | log | |
+microsoft/onedrive/logs | log | OneDrive |
+obs-studio/logs | log | OBS Studio |
+obs-studio/crashes | log | OBS Studio |
+appdata/roaming/zoom/logs | log | Zoom |
+code/logs | log | VS Code |
+cursor/logs | log | Cursor |
+.vscode-server/data/logs | log | VS Code Server |
+.cache/claude-cli-nodejs | log | Claude Code |
+appdata/local/claude-cli-nodejs/cache | log | Claude Code |
+.claude/debug | log | Claude Code |
+discord/logs | log | Discord |
+claude/logs | log | Claude |
+claude-data/claude_*/logs | log | Claude |
+library/logs/* | log | |
+/var/log/journal | log | System journal | Better with: sudo journalctl --vacuum-size=100M
+/var/lib/systemd/coredump | log | Crash dumps |
+/var/crash | log | Crash dumps |
+
+# Temporary files. Shinku only counts what nobody changed for a week.
+appdata/local/temp/* | temp
+appdata/locallow/temp/* | temp
+packages/*/ac/temp | temp
+packages/*/tempstate | temp
+/windows/temp/* | temp
+/tmp/* | temp
+/private/tmp/* | temp
+/var/tmp/* | temp
+
+# Trash.
+users/*/.trash | trash
+.trashes | trash
+/$$recycle.bin | trash | | Empty the Recycle Bin to free the space
+.local/share/trash | trash
+.trash-* | trash
+
+# The cache folders that every Chromium app has.
+gpupersistentcache | app
+dawngraphitecache | app
+dawnwebgpucache | app
+grshadercache | app
+shadercache | app
+"""
+
+/// The bit for a marker of the table.
+fn marker(word: str) -> u32 {
+    match word {
+        "csproj" => DOTNET, "sln" => SOLUTION, "uproject" => UPROJECT, "unity" => UNITY, "godot" => GODOT, "composer" => COMPOSER, "mix" => MIX
+        "swift" => SWIFT, "haskell" => HASKELL, "zig" => ZIG, "package" => PACKAGE, "gradle" => GRADLE, "sbt" => SBT
+        _ => 0
+    }
+}

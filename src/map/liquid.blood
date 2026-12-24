@@ -1,0 +1,95 @@
+/// How the liquid in a cell moves: its level follows its target like a soft spring, and the surface
+/// carries a few standing waves that die down.
+namespace shinku
+
+/// Stiffness and damping of the level. A little under critical, so it overshoots once.
+priv const LEVEL_PULL: f32 = 81.0
+priv const LEVEL_DRAG: f32 = 12.6
+
+/// Much weaker than real gravity in points, so that wide cells heave slowly.
+priv const GRAVITY: f32 = 900.0
+
+/// Seconds for the roughness of a surface to fall to a third.
+priv const CALM: f32 = 0.5
+
+/// Headroom above the liquid of a full cell, so that its surface stays visible.
+pub fn air(h: f32) -> f32 { if h < 30.0 { 0.0 } else { std.num.min(h * 0.12, 22.0) } }
+
+/// Moves the liquid of the cell on by `dt` seconds. False when it is completely still.
+pub fn Cell.step_liquid(mut c: Cell, dt: f32) -> bool {
+    let rising = c.liquid.level != c.liquid.target || c.liquid.speed != 0.0
+    if rising { c.liquid.settle(dt) }
+    let waving = false
+    for n in 0..MODES {
+        if c.liquid.wave[n] != 0.0 || c.liquid.push[n] != 0.0 {
+            c.swing(n, dt)
+            waving = true
+        }
+    }
+    let rough = c.liquid.roughness != 0.0
+    if rough {
+        c.liquid.roughness *= std.f32.exp(-dt / CALM)
+        if c.liquid.roughness < 0.01 { c.liquid.roughness = 0.0 }
+    }
+    rising || waving || rough
+}
+
+priv fn Liquid.settle(mut l: Liquid, dt: f32) {
+    // Short steps keep the spring stable after a slow frame.
+    let left = std.num.min(dt, 0.25)
+    while left > 0.0 {
+        let step = std.num.min(left, 1.0 / 120.0)
+        l.speed += (LEVEL_PULL * (l.target - l.level) - LEVEL_DRAG * l.speed) * step
+        l.level += l.speed * step
+        left -= step
+    }
+    if (l.target - l.level).abs() < 0.001 && l.speed.abs() < 0.01 {
+        l.level = l.target
+        l.speed = 0.0
+    }
+}
+
+/// The angular frequency of wave `n` in this cell, from the dispersion of shallow water.
+priv fn Cell.pace(c: Cell, n: u64) -> f32 {
+    let k = (n + 1).to_f32() * std.f32.PI / std.num.max(c.place.drawn.w, 1.0)
+    let depth = std.num.max(c.liquid.level * c.place.drawn.h, 4.0)
+    let x = k * depth
+    let tanh = 1.0 - 2.0 / (std.f32.exp(2.0 * x) + 1.0)
+    std.f32.sqrt(std.num.clamp(GRAVITY * k * tanh, 0.25, 1600.0))
+}
+
+/// One damped wave, solved exactly, so that no frame step can blow it up.
+priv fn Cell.swing(mut c: Cell, n: u64, dt: f32) {
+    let pace = c.pace(n)
+    let fade = std.f32.exp(-dt * (0.75 + 0.6 * n.to_f32()))
+    let cos = std.f32.cos(pace * dt)
+    let sin = std.f32.sin(pace * dt)
+    let height = c.liquid.wave[n]
+    let speed = c.liquid.push[n]
+    c.liquid.wave[n] = fade * (height * cos + speed / pace * sin)
+    c.liquid.push[n] = fade * (speed * cos - height * pace * sin)
+    if c.liquid.wave[n].abs() < 0.05 && c.liquid.push[n].abs() < 0.2 {
+        c.liquid.wave[n] = 0.0
+        c.liquid.push[n] = 0.0
+    }
+}
+
+/// Disturbs the surface `x` points from the left edge.
+pub fn Cell.splash(mut c: Cell, x: f32, force: f32) {
+    let drawn = c.place.drawn
+    if c.liquid.level <= 0.0 || drawn.h < 30.0 || drawn.w <= 0.0 { return }
+    c.liquid.contact = std.num.clamp(x / drawn.w, 0.0, 1.0)
+    // The three waves together stay near a tenth of the cell's height.
+    let most = std.num.min(drawn.h * 0.06, 16.0)
+    let kick = std.num.clamp(force / 150.0, -1.0, 1.0) * most
+    let weight: [f32; 3] = [1.0, 0.6, 0.35]
+    for n in 0..MODES {
+        let pace = c.pace(n)
+        let shape = std.f32.cos((n + 1).to_f32() * std.f32.PI * c.liquid.contact)
+        // The speed is bounded by what is left of the largest height, so splashes do not add up.
+        let top = most * weight[n]
+        let room = std.f32.sqrt(std.num.max(top * top - c.liquid.wave[n] * c.liquid.wave[n], 0.0)) * pace
+        c.liquid.push[n] = std.num.clamp(c.liquid.push[n] + kick * weight[n] * shape * pace, -room, room)
+    }
+    c.liquid.roughness = std.num.min(1.0, c.liquid.roughness + force.abs() / 150.0)
+}

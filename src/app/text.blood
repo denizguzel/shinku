@@ -1,0 +1,43 @@
+/// Sizes, counts and ages in words.
+namespace shinku
+
+/// Decimal units, as the file manager counts them. Larger units get more places.
+pub fn size_text(bytes: u64) -> str {
+    if bytes >= 1_000_000_000_000 { "${fixed(bytes.to_f64() / 1.0e12, 2)} TB" }
+    else if bytes >= 1_000_000_000 { "${fixed(bytes.to_f64() / 1.0e9, 1)} GB" }
+    else if bytes >= 1_000_000 { "${fixed(bytes.to_f64() / 1.0e6, 0)} MB" }
+    else if bytes == 0 { "0 B" }
+    else if bytes < 500 { "$bytes B" }
+    else { "${fixed(bytes.to_f64() / 1.0e3, 0)} KB" }
+}
+
+/// `v`, which is not negative, with 0, 1 or else 2 decimals, rounded half up.
+pub fn fixed(v: f64, places: u64) -> str {
+    let scale: u64 = if places == 0 { 1 } else if places == 1 { 10 } else { 100 }
+    let units = (v * scale.to_f64() + 0.5).to_u64()
+    if scale == 1 { return "$units" }
+    let part = units % scale
+    let zero = if scale == 100 && part < 10 { "0" } else { "" }
+    "${units / scale}.$zero$part"
+}
+
+/// A count with commas between the thousands.
+pub fn count_text(n: u64) -> str {
+    let digits = "$n"
+    let text = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { text.push(",") }
+        text.push(digits[i..i + 1])
+    }
+    text
+}
+
+/// How long ago something changed, in the largest unit that says enough.
+pub fn age_text(days: u64) -> str {
+    if days == 0 { "today" }
+    else if days == 1 { "yesterday" }
+    else if days < 45 { "$days days ago" }
+    // Months go on until two full years, so that there is never "1 years".
+    else if days < 730 { "${(days + 15) / 30} months ago" }
+    else { "${days / 365} years ago" }
+}

@@ -1,0 +1,89 @@
+/// The names of files and folders that tell something about the folder that holds them.
+namespace shinku
+
+pub const GIT: u32 = 1
+pub const CARGO: u32 = 2
+pub const PACKAGE: u32 = 4
+pub const VENV: u32 = 8
+pub const CACHE_TAG: u32 = 16
+pub const PUBSPEC: u32 = 32
+pub const GRADLE: u32 = 64
+pub const MAVEN: u32 = 128
+pub const PODFILE: u32 = 256
+pub const CMAKE_CACHE: u32 = 512
+// 1024 is LINKED, which the scanner sets.
+pub const WIN_CARGO_TARGET: u32 = 2048
+pub const GIT_HEAD: u32 = 4096
+pub const GIT_REFS: u32 = 8192
+pub const GIT_OBJECTS: u32 = 16384
+pub const CARGO_NON_FILE: u32 = 32768
+pub const RUSTC_INFO: u32 = 65536
+pub const DOTNET: u32 = 1 << 17
+pub const SOLUTION: u32 = 1 << 18
+pub const COMPOSER: u32 = 1 << 19
+pub const MIX: u32 = 1 << 20
+pub const SWIFT: u32 = 1 << 21
+pub const HASKELL: u32 = 1 << 22
+pub const ZIG: u32 = 1 << 23
+pub const UPROJECT: u32 = 1 << 24
+pub const UNITY: u32 = 1 << 25
+pub const GODOT: u32 = 1 << 26
+pub const SBT: u32 = 1 << 27
+/// A bare repository has no `.git`, so it takes all three of these.
+pub const BARE: u32 = GIT_HEAD | GIT_REFS | GIT_OBJECTS
+
+/// The bit that one entry of a folder adds to its markers. This runs for every entry of the disk.
+priv fn mark_of(name: [u8], regular: bool) -> u32 {
+    if name.len < 4 { return 0 }
+    // Volumes that ignore case can hold `.GIT`, which Git treats as its own.
+    if name.len == 4 && ascii_name(name, ".git") { return GIT }
+    let exact = named_mark(name, regular)
+    if exact != 0 || !regular || name.len < 5 { return exact }
+    suffix_mark(name)
+}
+
+priv fn named_mark(name: [u8], regular: bool) -> u32 {
+    // The length rules out most names at once.
+    match name.len {
+        4 => if same(name, "HEAD") { GIT_HEAD } else if same(name, "refs") { GIT_REFS } else { 0 }
+        7 => if same(name, "objects") { GIT_OBJECTS } else if same(name, "pom.xml") { MAVEN } else if same(name, "Podfile") { PODFILE } else if same(name, "mix.exs") { MIX } else { 0 }
+        9 => if same(name, "build.zig") { ZIG } else if same(name, "build.sbt") { SBT } else { 0 }
+        10 => if same(name, "Cargo.toml") { if regular { CARGO } else { CARGO_NON_FILE } } else if same(name, "pyvenv.cfg") { VENV } else if same(name, "stack.yaml") { HASKELL } else { 0 }
+        12 => if same(name, "package.json") { PACKAGE } else if same(name, "CACHEDIR.TAG") { CACHE_TAG } else if same(name, "pubspec.yaml") { PUBSPEC } else if same(name, "build.gradle") { GRADLE } else { 0 }
+        13 => if same(name, "Package.swift") { SWIFT } else if same(name, "composer.json") { COMPOSER } else if same(name, "project.godot") { GODOT } else { 0 }
+        14 => if same(name, "CMakeCache.txt") { CMAKE_CACHE } else { 0 }
+        15 => if same(name, "ProjectSettings") { UNITY } else { 0 }
+        16 => if same(name, "build.gradle.kts") { GRADLE } else if same(name, ".rustc_info.json") { RUSTC_INFO } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn suffix_mark(name: [u8]) -> u32 {
+    let last = name[name.len - 1]
+    if last != 'j' && last != 'n' && last != 'x' && last != 'l' && last != 't' { return 0 }
+    if ends_in(name, ".csproj") || ends_in(name, ".fsproj") || ends_in(name, ".vbproj") { DOTNET }
+    else if ends_in(name, ".sln") || ends_in(name, ".slnx") { SOLUTION }
+    else if ends_in(name, ".cabal") { HASKELL }
+    else if ends_in(name, ".uproject") { UPROJECT }
+    else { 0 }
+}
+
+priv fn ends_in(name: [u8], end: str) -> bool {
+    if name.len < end.len() { return false }
+    let from = name.len - end.len()
+    for i in 0..end.len() { if name[from + i] != end.byte(i) { return false } }
+    true
+}
+
+/// Whether `raw` is `lower`, which is in lower case, when ASCII case is ignored.
+priv fn ascii_name(raw: [u8], lower: str) -> bool {
+    if raw.len != lower.len() { return false }
+    for i in 0..raw.len {
+        let c = raw[i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Exact equality of bytes.
+priv fn same(raw: [u8], want: str) -> bool { raw.len == want.len() && ends_in(raw, want) }

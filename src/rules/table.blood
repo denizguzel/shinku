@@ -1,0 +1,137 @@
+/// The folders that Shinku knows by where they are. To teach it a new one, add a line to `KNOWN`.
+namespace shinku
+
+/// One line of `KNOWN`.
+pub struct Rule {
+    /// The end of the path, last folder first.
+    path: Vec<str>
+    /// The path starts at the root of a drive or file system.
+    whole: bool = false
+    /// None for a folder that must stay, whatever another rule says.
+    kind: Option<Kind>
+    app: str
+    /// Said instead of the remedy of the kind.
+    note: str = ""
+    /// Markers next to the folder, of which one is needed.
+    beside: u32 = 0
+}
+
+pub struct Rules {
+    all: Vec<Rule> = []
+    /// Rules by length and first letter of the folder name, so that most folders are done at once.
+    named: Vec<Vec<u32>> = []
+    /// Rules whose folder name has a star.
+    starred: Vec<u32> = []
+}
+
+priv fn slot(len: u64, first: u8) -> u64 { (len * 31 + folded(first).to_u64()) % 512 }
+
+priv fn folded(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn read_rules(text: str) -> Rules {
+    let r = Rules {}
+    for _ in 0..512u64 { r.named.push([]) }
+    for line in text.lines() {
+        if line.trim() == "" || line.starts_with("#") { continue }
+        let cells: Vec<str> = []
+        for c in line.split("|") { cells.push(c.trim().clone()) }
+        while cells.len() < 4 { cells.push("") }
+        let words = cells[1].split(" beside ")
+        let beside: u32 = 0
+        if words.len() > 1 { for w in words[1].split(" ") { beside = beside | marker(w) } }
+        let whole = cells[0].starts_with("/")
+        let parts = (if whole { cells[0][1..cells[0].len()].clone() } else { cells[0].clone() }).split("/")
+        let path: Vec<str> = []
+        for i in 0..parts.len() { path.push(parts[parts.len() - 1 - i].clone()) }
+        let ix = r.all.len().to_u32()
+        if path[0].contains("*") { r.starred.push(ix) } else { r.named[slot(path[0].len(), path[0].byte(0))].push(ix) }
+        r.all.push(Rule { path: move path, whole, kind: kind_named(words[0]), app: cells[2].clone(), note: cells[3].clone(), beside })
+    }
+    move r
+}
+
+/// The word for each kind in the table. `keep` has none.
+fn kind_named(word: str) -> Option<Kind> {
+    match word {
+        "node" => .Some(.Node), "rust" => .Some(.Rust), "web" => .Some(.Web), "python" => .Some(.Python), "dotnet" => .Some(.Dotnet)
+        "go" => .Some(.Go), "java" => .Some(.Java), "flutter" => .Some(.Flutter), "cpp" => .Some(.Cpp), "engine" => .Some(.Engine)
+        "build" => .Some(.Builds), "terraform" => .Some(.Terraform), "package" => .Some(.Packages), "xcode" => .Some(.Xcode)
+        "model" => .Some(.Models), "editor" => .Some(.Editors), "browser" => .Some(.Browsers), "game" => .Some(.Games)
+        "shader" => .Some(.Shaders), "offline" => .Some(.Offline), "app" => .Some(.Caches), "update" => .Some(.Updates)
+        "log" => .Some(.Logs), "temp" => .Some(.Temp), "trash" => .Some(.Trash)
+        _ => .None
+    }
+}
+
+/// Whether `name` fits `want`, which is in lower case. A star stands for any text.
+fn fits(want: str, name: [u8]) -> bool {
+    let w: u64 = 0
+    let n: u64 = 0
+    let star = std.u64.MAX
+    let from: u64 = 0
+    while n < name.len {
+        if w < want.len() && want.byte(w) == '*' { star = w; from = n; w += 1 }
+        else if w < want.len() && want.byte(w) == folded(name[n]) { w += 1; n += 1 }
+        else if star != std.u64.MAX { w = star + 1; from += 1; n = from }
+        else { return false }
+    }
+    while w < want.len() && want.byte(w) == '*' { w += 1 }
+    w == want.len()
+}
+
+/// The folders above the root that was read, last first, without the drive or the server.
+fn above(root: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for p in root.split("/") { if p != "" { parts.push(p.clone()) } }
+    let skip: u64 = if root.starts_with("//") { 2 } else if !parts.is_empty() && parts[0].ends_with(":") { 1 } else { 0 }
+    let out: Vec<str> = []
+    for i in 0..parts.len().saturating_sub(skip) { out.push(parts[parts.len() - 1 - i].clone()) }
+    out
+}
+
+/// The rule for a folder: the longest path that fits. `beside` are the markers next to the folder.
+fn Disk.rule_for(d: Disk, node: u32, beside: u32, project: bool) -> Option<u32> {
+    let raw = d.raw_name(node)
+    if raw.len == 0 { return .None }
+    let best: Option<u32> = .None
+    let depth: u64 = 0
+    for ix in d.rules.named[slot(raw.len, raw[0])] {
+        if d.rules.all[ix.to_u64()].path.len() > depth && d.obeys(node, ix, beside, project) { best = .Some(ix); depth = d.rules.all[ix.to_u64()].path.len() }
+    }
+    for ix in d.rules.starred {
+        if d.rules.all[ix.to_u64()].path.len() > depth && d.obeys(node, ix, beside, project) { best = .Some(ix); depth = d.rules.all[ix.to_u64()].path.len() }
+    }
+    best
+}
+
+priv fn Disk.obeys(d: Disk, node: u32, ix: u32, beside: u32, project: bool) -> bool {
+    let r: view Rule = d.rules.all[ix.to_u64()]
+    if r.beside != 0 && (!project || (beside & r.beside) == 0) { return false }
+    let at = node
+    let out: u64 = 0
+    let top = false
+    for i in 0..r.path.len() {
+        if top { return false }
+        if at != 0 {
+            if !fits(r.path[i], d.raw_name(at)) { return false }
+            // A WSL disk is a file system of its own.
+            at = d.parent(at)
+            if d.nodes[at.to_u64()].wsl && d.mount_at(at).is_some() { top = true }
+        } else {
+            if out >= d.root_parents.len() || !fits(r.path[i], std.bytes.of_str(d.root_parents[out]).view_of()) { return false }
+            out += 1
+        }
+    }
+    !r.whole || top || at == 0 && out == d.root_parents.len()
+}
+
+/// Caches of these apps belong to a category of their own.
+fn Kind.for_app(k: Kind, app: str) -> Kind {
+    if k != .Caches && k != .Unknown { return k }
+    match app {
+        "Chrome" | "Edge" | "Brave" | "Firefox" | "Vivaldi" | "Opera" | "Arc" | "Zen" | "LibreWolf" | "Thorium" | "Chromium" | "Safari" => .Browsers
+        "Steam" | "Epic Games" | "GOG Galaxy" | "EA app" | "Ubisoft Connect" | "Battle.net" | "Riot Client" | "Rockstar Games" | "Minecraft" | "Heroic" => .Games
+        "VS Code" | "VS Code Insiders" | "VSCodium" | "Cursor" | "Windsurf" | "Zed" | "JetBrains" | "Visual Studio" | "Android Studio" => .Editors
+        _ => k
+    }
+}

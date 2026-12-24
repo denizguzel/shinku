@@ -1,0 +1,141 @@
+namespace shinku
+
+test "a cache is grouped under the app named by its path" {
+    for (path, app) in [
+        ("C:/Users/x/AppData/Local/Google/Chrome/User Data/Default/Cache", "Chrome")
+        ("C:/Users/x/AppData/Local/Google/Chrome/User Data/Profile 2/Code Cache", "Chrome")
+        ("C:/Users/x/AppData/Local/Microsoft/Edge/User Data/Default/GPUCache", "Edge")
+        ("C:/Users/x/AppData/Roaming/Code/CachedData", "VS Code")
+        ("C:/Users/x/AppData/Roaming/discord/Cache", "Discord")
+        ("C:/Users/x/AppData/Local/Discord/Cache", "Discord")
+        ("C:/Users/x/AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/Code Cache", "Claude")
+        ("C:/Users/x/AppData/Local/EpicGamesLauncher/Saved/webcache_4430", "Epic Games")
+        ("C:/Users/x/appdata/local/Programs/bruno/resources/cache", "Bruno")
+        ("C:/Users/x/AppData/Local/youtube-music-updater", "YouTube Music")
+        ("C:/ProgramData/NVIDIA Corporation/NV_Cache", "NVIDIA")
+        ("C:/Program Files (x86)/Steam/appcache/httpcache", "Steam")
+        ("/home/x/.cache/opencode/bin", "Opencode")
+        ("/Users/x/Library/Caches/Google/Chrome/Default", "Chrome")
+        ("C:/Users/x/AppData/Local/Temp/thing/Cache", "")
+        ("C:/Users/x/AppData/Local/GPUCache", "")
+        ("D:/work/site/Code Cache", "")
+    ] {
+        assert app_name(path) == app
+    }
+}
+
+priv fn file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(path, text)?
+}
+
+/// What cargo leaves at the top of a target directory, and one object in it.
+priv fn cargo_output_in(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file("$dir/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")?
+    file("$dir/.rustc_info.json", "{}")?
+    file("$dir/debug/unit.o", "object")?
+}
+
+/// Unlike `read_disk`, this keeps the role that the root gets from its own path.
+priv fn scanned(root: str) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process } {
+    let tree = Disk.new(root, 0)
+    let walker = Scan.new()
+    defer (move walker).close()
+    walker.run(root)
+    while walker.merge_into(mut tree, 1_000_000) {}
+    tree.finish()
+    tree
+}
+
+priv fn found(d: Disk) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in d.items { out.push("${it.kind.label()} ${d.below(it.node)}") }
+    out.sort()
+    out
+}
+
+test "cargo output in a hidden cache shows as builds and the sources next to it stay" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Folder, std.os.Libc, std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-cargo")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let base = scratch.path()
+        let cache = "$base/.cache"
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        cargo_output_in("$cache/forge/out")?
+        cargo_output_in("$cache/forge/out-release")?
+        // Output inside output belongs to it.
+        cargo_output_in("$cache/forge/out/package/again")?
+        file("$cache/forge/checkout/lib.rs", "pub fn x() {}")?
+        file("$cache/plainfiles/entry", "x")?
+        // Sources make a folder in `.cache` a workspace, whether it was built or not.
+        file("$cache/sources/nested/Cargo.toml", "[package]")?
+        file("$cache/manifest/Cargo.toml", "[package]")?
+        // A cache that declares itself one goes as a whole.
+        file("$cache/declared/CACHEDIR.TAG", tag)?
+        cargo_output_in("$cache/declared/out")?
+        // A checkout keeps its cache, but not the build output in it.
+        file("$cache/holding/lib/.git/HEAD", "ref")?
+        cargo_output_in("$cache/holding/lib/out")?
+        // The tag alone says cache, not Rust.
+        file("$base/docs/gen/CACHEDIR.TAG", tag)?
+        cargo_output_in("$base/elsewhere/artifacts")?
+        let d = scanned(base)
+        assert found(d) == [
+            "App caches /.cache/declared", "App caches /docs/gen"
+            "Rust builds /.cache/forge/out", "Rust builds /.cache/forge/out-release", "Rust builds /.cache/holding/lib/out"
+            "Rust builds /elsewhere/artifacts", "Unknown caches /.cache/plainfiles"
+        ]
+        // Every reclaimable byte is counted once, on the map and in the categories.
+        let listed: u64 = 0
+        for it in d.items { listed += d.bytes(it.node) }
+        let summed: u64 = 0
+        for kind in [Kind.Caches, .Unknown, .Rust] { summed += d.kind_totals[kind.ix()].bytes }
+        assert d.reclaimable(0) == listed && summed == listed
+    }
+}
+
+priv fn app_caches() -> App {
+    let tree = planted("/x/AppData/Local", 0, [
+        Plant { path: "" }
+        Plant { path: "Steam", loose: 9000 }
+        Plant { path: "discord", loose: 3000 }
+        Plant { path: "Discord", loose: 1500 }
+        Plant { path: "Loose", loose: 5000 }
+    ])
+    for node in 1..5u32 { tree.items.push(Item { node, kind: .Caches }) }
+    let window = App.new("/x", move tree)
+    window.resize(1280.0, 800.0)
+    window.act(.List(.Category(.Caches)))
+    move window
+}
+
+test "app caches add up by app and one app narrows the list and the map" {
+    let a = app_caches()
+    let groups: Vec<str> = []
+    for g in a.disk.app_totals { groups.push("${g.name} ${g.tally.bytes} ${g.tally.count}") }
+    assert groups == ["Steam 9000 1", "Loose 5000 1", "Discord 4500 2"]
+    a.act(.List(.AppGroup("Discord")))
+    assert a.list.results.len() == 2 && a.reclaimable() == 4500 && a.map.matches_only
+    // The other groups stay in the panel with their totals.
+    assert a.disk.app_totals.len() == 3
+    a.act(.List(.AppGroup("Discord")))
+    assert a.list.results.len() == 4
+    a.act(.List(.AppGroup("Steam")))
+    a.act(.List(.Category(.Caches)))
+    assert a.list.filters.app.is_none() && a.list.results.len() == 4
+    a.act(.List(.Search("vs code")))
+    assert a.list.results.is_empty()
+    a.act(.List(.Search("discord")))
+    assert a.list.results.len() == 2
+}
+
+test "the JSON report names the app of an item" {
+    provide { std.sys.Host } {
+        let a = app_caches()
+        let text = json_report(mut a.disk, "/x", Space {}, 1)
+        let bytes = std.bytes.of_str(text)
+        let doc = std.json.Cursor.new(bytes.view_of())
+        assert doc.field("items")?.index(0)?.field("app")?.as_str()? == "Steam"
+    }
+}

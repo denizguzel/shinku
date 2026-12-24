@@ -1,0 +1,39 @@
+/// What the window needs from Windows: the icon, the title bar and frames while it moves.
+namespace shinku
+
+extern service TitleBar {
+    @target(os: "windows") fn active_window() -> u64 = "GetActiveWindow"
+    @target(os: "windows") fn module(name: u64) -> u64 = "GetModuleHandleW"
+    @target(os: "windows") fn metric(index: i32) -> i32 = "GetSystemMetrics"
+    @target(os: "windows") fn load_image(module: u64, name: u64, kind: u32, width: i32, height: i32, flags: u32) -> u64 = "LoadImageW"
+    @target(os: "windows") fn send(window: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "SendMessageW"
+    @target(os: "windows") fn frame(host: u64) = "shinku_title_install"
+    @target(os: "windows") fn turn() -> u32 = "shinku_title_turn"
+}
+
+/// The UI library's window class has no icon, so give the new window the one inside the exe.
+fn windows_icon() needs { TitleBar } {
+    if std.os.target_os() != 2 { return }
+    let window = TitleBar.active_window()
+    let exe = TitleBar.module(0)
+    // ICON_SMALL at SM_CXSMICON and ICON_BIG at SM_CXICON: icon 1, IMAGE_ICON, LR_SHARED, WM_SETICON.
+    for (which, size) in [(0u64, TitleBar.metric(49)), (1u64, TitleBar.metric(11))] {
+        let _ = TitleBar.send(window, 0x80, which, TitleBar.load_image(exe, 1, 1, size, size, 0x8000))
+    }
+}
+
+/// Whether this is a local build. tools/build/resources.py marks those with resource 2.
+fn dev_build() -> bool needs { Folder } { std.os.target_os() == 2 && Folder.resource_find(0, 2, 10) != 0 }
+
+/// Lets the header be the title bar.
+fn windows_title(sh: ui.Window) needs { TitleBar } {
+    if std.os.target_os() != 2 { return }
+    TitleBar.frame(sh.host_handle())
+}
+
+/// The size of the window in points while the user moves or resizes it or has its menu open. Windows
+/// reads all input during that time.
+fn windows_turn() -> Option<ui.Size> needs { TitleBar } {
+    let size = if std.os.target_os() == 2 { TitleBar.turn() } else { 0u32 }
+    if size == 0 { .None } else { .Some(ui.Size { w: (size & 0xFFFF).to_f32(), h: (size >> 16).to_f32() }) }
+}

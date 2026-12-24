@@ -1,0 +1,191 @@
+/// The Metal source of the flat map: a cell, the bar of a category and the drop of the brand are all
+/// cells of liquid, and `shinku_halo_fs` is the light around full cells. `marks.blood` packs the
+/// numbers that are read here; `fill` carries the opacity in its alpha.
+namespace shinku
+
+priv const FILL_SOURCE: str = r#"
+static inline float3 shinku_rgb(uint hex) {
+    float3 c = float3((hex >> 16) & 255u, (hex >> 8) & 255u, hex & 255u) / 255.0f;
+    return select(pow((c + 0.055f) / 1.055f, float3(2.4f)), c / 12.92f, c <= float3(0.04045f));
+}
+
+// `pow` of a negative number is undefined in Metal, even squared.
+static inline float shinku_bell(float x) { return exp(-x * x); }
+
+// Coverage from a distance that is negative inside.
+static inline float shinku_in(float d, float aa) { return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f); }
+
+static inline float shinku_clip(device const QuadInst &q, device const ClipRect *clips, float2 pt, float aa) {
+    if ((q.flags & 32u) != 0u) {
+        uint slot = q.flags >> 16u;
+        return slot >= 16384u ? 0.0f : clip_coverage(clips[slot], pt, aa);
+    }
+    return clip_reject(q.clip, pt) ? 0.0f : 1.0f;
+}
+
+// Half the width and the middle of the brand drop at height `y`, in units of its box width. The box
+// is 1.145 high. A round belly, and a tip that leans to the right.
+static inline float2 shinku_drop(float y) {
+    if (y >= 0.4217f) {
+        float dy = y - 0.715f;
+        return float2(sqrt(max(0.43f * 0.43f - dy * dy, 0.0f)), 0.5f);
+    }
+    float t = max(y, 0.0f) / 0.4217f;
+    return float2(0.3145f * pow(t, 1.25f), 0.5f + 0.07f * (1.0f - t) * (1.0f - t));
+}
+
+static inline float4 shinku_brand(float2 local, float2 size, float share, float phase, float aa) {
+    float unit = min(size.x, size.y / 1.145f);
+    float2 p = local / unit;
+    float soft = aa / unit;
+    float2 edge = shinku_drop(p.y);
+    float cover = shinku_in(max(abs(p.x - edge.y) - edge.x, max(-p.y, p.y - 1.145f)), soft);
+    float2 hub = p - float2(0.5f, 0.715f);
+    float r = length(hub);
+    // The centre of a disk, and the quarter that can go.
+    cover *= 1.0f - shinku_in(r - 0.11f, soft);
+    float surface = 1.145f * (1.0f - share) + 0.012f * sin(p.x * 11.0f + phase * 6.2831853f * 2.0f) * step(0.02f, share) * step(share, 0.98f);
+    float full = shinku_in(surface - p.y, soft);
+    float3 body = mix(shinku_rgb(0xe41b33), shinku_rgb(0x86071c), clamp((p.x + p.y - 0.6f) / 1.2f, 0.0f, 1.0f));
+    float quarter = shinku_in(max(max(0.0f - hub.x, 0.0f - hub.y) + 0.025f, r - 0.31f), soft);
+    float gap = shinku_in(max(max(-hub.x - 0.025f, -hub.y - 0.025f), r - 0.335f), soft);
+    body = mix(body, shinku_rgb(0x2a040b), gap * (1.0f - quarter));
+    body = mix(body, shinku_rgb(0xff7a68), quarter);
+    float shine = shinku_in(abs(length(hub - float2(0.03f, 0.02f)) - 0.32f) - 0.018f, soft) * step(hub.x, -0.12f) * step(hub.y, 0.12f);
+    body = mix(body, shinku_rgb(0xffc3b8), shine * 0.75f);
+    float3 dry = mix(shinku_rgb(0x2b151a), body, 0.14f);
+    float3 col = mix(dry, body, full);
+    float line = shinku_in(abs(p.y - surface) - 0.016f, soft) * step(0.02f, share) * step(share, 0.98f);
+    col = mix(col, shinku_rgb(0xff8b78), line);
+    return float4(col, cover);
+}
+
+static inline float4 shinku_bar(device const QuadInst &q, float2 local, float2 size, float aa) {
+    float share = float(q.fill.r) / max(float(q.fill.a), 1e-4f);
+    float roughness = float(q.second_ink.g);
+    float contact = float(q.second_ink.b) * size.x;
+    float phase = float(q.border.x) - 1.0f;
+    float edge = share * size.x;
+    float near = shinku_bell((edge - contact) / 60.0f);
+    edge += roughness * (1.4f + 2.4f * near) * sin(local.y * 0.31f + phase * 6.2831853f * 5.0f);
+    if (share <= 0.0f) return float4(0.0f);
+    edge = max(edge, 3.0f);
+    float inside = shinku_in(max(local.x - edge, sdf_rrect(local - size * 0.5f, size * 0.5f, 7.0f, false)), aa);
+    float3 col = mix(shinku_rgb(0x33030d), shinku_rgb(0x8c0c20), clamp(local.x / max(edge, 1.0f), 0.0f, 1.0f));
+    col = mix(col, shinku_rgb(0x3a020b), smoothstep(0.35f, 1.0f, local.y / size.y) * 0.45f);
+    float ripple = shinku_bell((local.x - contact) / 22.0f) * roughness;
+    col += shinku_rgb(0xff6a5c) * ripple * 0.10f;
+    col = mix(col, shinku_rgb(0xff6a5c), shinku_in(abs(local.x - edge + 0.9f) - 0.7f, aa));
+    return float4(col, inside);
+}
+
+static inline float4 shinku_cell(device const QuadInst &q, float2 local, float2 size, uint flags, float seed, float aa) {
+    bool hot = (flags & 1u) != 0u;
+    bool picked = (flags & 2u) != 0u;
+    bool group = (flags & 4u) != 0u;
+    bool rest = (flags & 8u) != 0u;
+    bool nested = (flags & 16u) != 0u;
+    float scale = 1.0f / max(float(q.fill.a), 1e-4f);
+    float level = clamp(float(q.fill.r) * scale, 0.0f, 1.0f);
+    float round = min(6.0f, min(size.x, size.y) * 0.18f);
+    float d = sdf_rrect(local - size * 0.5f, size * 0.5f, round, false);
+    float cover = shinku_in(d, aa);
+    float down = local.y / max(size.y, 1.0f);
+
+    float3 col = shinku_rgb(group ? (nested ? 0x140d10u : 0x110b0du) : (nested ? 0x1d1216u : 0x181013u));
+    col *= 1.12f - 0.24f * down;
+    if (rest) {
+        float hatch = step(0.82f, fract((local.x + local.y) / 7.0f));
+        col = mix(shinku_rgb(0x100b0d), shinku_rgb(0x1f171a), hatch);
+    }
+
+    if (level > 0.0f && !group && !rest) {
+        float w = max(size.x, 1.0f);
+        float head = size.y < 30.0f ? 0.0f : min(size.y * 0.12f, 22.0f);
+        float phase = float(q.border.x) - 1.0f;
+        float turn = phase * 6.2831853f;
+        float u = local.x / w * 3.14159265f;
+        float wave = float(q.fill.g) * scale * cos(u) + float(q.fill.b) * scale * cos(2.0f * u) + float(q.second_ink.r) * cos(3.0f * u);
+        float roughness = float(q.second_ink.g);
+        float from = local.x - float(q.second_ink.b) * w;
+        float near = shinku_bell(from / (w * 0.18f + 12.0f));
+        wave += roughness * min(3.0f, size.y * 0.03f) * near * sin(abs(from) * 0.22f - turn * 6.0f);
+        float top = size.y - level * (size.y - head);
+        float surface = top - wave;
+        float wet = shinku_in(surface - local.y, aa);
+        float below = max(local.y - surface, 0.0f);
+
+        // A thinner sheet behind the front one shows while the surface moves.
+        float back = top + wave * 0.7f - roughness * 2.5f;
+        col = mix(col, shinku_rgb(0x5a0715), shinku_in(back - local.y, aa) * (1.0f - wet) * min(1.0f, roughness * 2.0f));
+
+        float3 liquid = mix(shinku_rgb(hot ? 0xbe1630u : 0x86081du), shinku_rgb(hot ? 0x5a0616u : 0x3a020du), smoothstep(0.0f, 1.0f, below / max(size.y - top, 40.0f)));
+        float slant = (local.x * 0.55f + local.y) / (w * 0.55f + size.y);
+        liquid *= 1.0f + 0.22f * shinku_bell((slant - (0.25f + seed * 0.07f)) / 0.09f);
+        liquid *= 1.0f - 0.30f * smoothstep(-14.0f, 0.0f, d);
+        liquid += shinku_rgb(0xff3b3f) * exp(-below / 6.0f) * 0.14f;
+        col = mix(col, liquid, wet);
+        float line = shinku_in(abs(local.y - surface - 0.7f) - (hot ? 1.0f : 0.7f), aa);
+        col = mix(col, shinku_rgb(hot ? 0xffa090u : 0xff6a5cu), line * step(2.0f, size.y));
+    }
+
+    float rim = shinku_in(abs(d + 0.5f) - 0.5f, aa);
+    float shown = picked ? 0.0f : hot ? 0.62f : group ? (nested ? 0.09f : 0.14f) : rest ? 0.05f : 0.09f;
+    col = mix(col, shinku_rgb(0xf4eae4), rim * shown);
+    if (picked) {
+        col = mix(col, shinku_rgb(0xf4eae4), shinku_in(abs(d + 1.1f) - 1.1f, aa));
+        col = mix(col, shinku_rgb(0x0b0809), shinku_in(abs(d + 2.9f) - 0.7f, aa) * 0.8f);
+    }
+    return float4(col, cover);
+}
+
+fragment QuadFOut shinku_fill_fs(
+    QuadVOut in [[stage_in]],
+    device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float aa = 0.5f / max(u.scale, 1.0f);
+    float cut = shinku_clip(q, clips, pt, aa);
+    float2 size = float2(q.rect.zw);
+    float2 local = pt - float2(q.rect.xy);
+    if (cut <= 0.0f || local.x < -aa || local.y < -aa || local.x > size.x + aa || local.y > size.y + aa) discard_fragment();
+
+    uint code = uint(float(q.radii.x) + 0.5f);
+    uint kind = code & 3u;
+    float4 c = kind == 0u ? shinku_cell(q, local, size, (code >> 2u) & 63u, float(code >> 8u), aa)
+        : kind == 1u ? shinku_bar(q, local, size, aa)
+        : shinku_brand(local, size, float(q.fill.r) / max(float(q.fill.a), 1e-4f), float(q.border.x) - 1.0f, aa);
+    float alpha = c.a * float(q.fill.a) * cut;
+    if (alpha <= 0.001f) discard_fragment();
+    float4 out = float4(c.rgb * alpha, alpha);
+    out.rgb = ign_dither_srgb(in.pos.xy, out);
+    return quad_over(out);
+}
+
+// Light that falls off outside a cell. It only adds, so neighbours are not covered.
+fragment QuadFOut shinku_halo_fs(
+    QuadVOut in [[stage_in]],
+    device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float aa = 0.5f / max(u.scale, 1.0f);
+    float cut = shinku_clip(q, clips, pt, aa);
+    float reach = max(float(q.radii.x), 1.0f);
+    float2 half_size = max(float2(q.rect.zw) * 0.5f - reach, float2(0.5f));
+    float d = sdf_rrect(pt - float2(q.rect.xy) - float2(q.rect.zw) * 0.5f, half_size, 6.0f, false);
+    if (cut <= 0.0f || d <= -aa || d >= reach) discard_fragment();
+    float fade = 1.0f - max(d, 0.0f) / reach;
+    bool white = float(q.fill.g) > 0.0f;
+    float power = float(q.fill.r) * cut * fade * fade * exp(-max(d, 0.0f) / 7.0f) * shinku_in(-d, aa);
+    float3 rgb = shinku_rgb(white ? 0xf4eae4u : 0xd8152du) * power * (white ? 0.40f : 0.55f);
+    return QuadFOut { float4(max(rgb + ign_dither(in.pos.xy) * power, float3(0.0f)), 0.0f), float4(0.0f) };
+}
+"#

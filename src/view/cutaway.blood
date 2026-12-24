@@ -1,0 +1,167 @@
+/// Draws the 3D view: a slab for every level with its cells on it, and over them the route of one file.
+namespace shinku
+
+priv const GIANT: u64 = 1_000_000_000
+
+/// Thickness of a level's slab, in points.
+priv const SLAB: f32 = 7.0
+
+priv fn cutaway(a: App, mut v: ui.View<Msg>, full: ui.Rect) {
+    let ease = a.three_d.ease()
+    let count = a.three_d.layers.len()
+    for i in 0..count {
+        // Each level follows the one above it.
+        let alpha = if i == 0 { 1.0 } else { std.num.clamp((ease - 0.12 * i.to_f32()) * 3.0, 0.0, 1.0) }
+        if alpha <= 0.0 { continue }
+        let m = a.plane(i)
+        let _ = v.paint_rect(plate_mark(m, SLAB * ease, alpha * std.num.min(1.0, ease * 2.0)))
+        sheets(a, mut v, i, m, alpha)
+        if i + 1 < count && a.three_d.layers[i].branch != NONE { guides(a, mut v, i, full, std.num.clamp(ease * 2.0 - 1.0, 0.0, 1.0)) }
+    }
+    let marks = if ease >= 0.7 { route_points(a, full) } else { [] }
+    route(a, mut v, marks, std.num.clamp((ease - 0.7) * 5.0, 0.0, 1.0))
+    let shown = std.num.clamp((ease - 0.9) * 10.0, 0.0, 1.0)
+    if shown <= 0.0 { return }
+    hint(a, mut v, full, shown)
+    for i in 0..count {
+        let m = a.plane(i)
+        caption(a, mut v, i, m, full, shown)
+        plates(a, mut v, i, m, marks, shown)
+    }
+}
+
+/// The cells of one level.
+priv fn sheets(a: App, mut v: ui.View<Msg>, i: u64, m: P, alpha: f32) {
+    let layer: view Layer = a.three_d.layers[i]
+    for c in layer.tiles {
+        if c.depth > 0 && !a.three_d.detail { continue }
+        if c.place.rect.w / m.w * m.u < 0.5 || c.place.rect.h / m.h * m.v < 0.5 { continue }
+        let top = c
+        while top.depth > 0 { top = layer.tiles[top.frame.to_u64()] }
+        let branch = !a.three_d.large && layer.branch != NONE && top.outer == layer.branch
+        let hot = a.pointer.over == Option.Some(c.node) && c.node != REST
+        let bytes = if c.node == REST { 0u64 } else { a.disk.bytes(c.node) }
+        let big = bytes >= GIANT && !a.disk.is_dir(c.node)
+        let level = if bytes == 0 || c.group { 0.0 } else { std.num.clamp((a.disk.reclaimable(c.node).to_f64() / bytes.to_f64()).to_f32(), 0.0, 1.0) }
+        let flags: u32 = (if branch { 1u32 } else { 0 }) | (if hot { 2u32 } else { 0 }) | (if big { 4u32 } else { 0 })
+            | (if c.depth > 0 { 8u32 } else { 0 }) | (if c.group && a.three_d.detail { 16u32 } else { 0 })
+            | (if c.node == REST { 32u32 } else { 0 }) | (if a.three_d.large && !big && !hot { 64u32 } else { 0 })
+        let _ = v.paint_rect(tile_mark(m, c.place.rect, level, flags, alpha))
+    }
+}
+
+/// Faint lines from the branch cell to the corners of the level that shows its inside.
+priv fn guides(a: App, mut v: ui.View<Msg>, i: u64, full: ui.Rect, alpha: f32) {
+    if alpha <= 0.0 { return }
+    let upper = a.plane(i)
+    let lower = a.plane(i + 1)
+    let r = a.three_d.layers[i].anchor
+    let s = (r.x - full.x) / full.w
+    let t = (r.y + r.h - full.y) / full.h
+    let _ = v.paint_rect(link_mark(upper.spot(s, t), lower.spot(0.0, 0.0), true, alpha, 0.0))
+    let _ = v.paint_rect(link_mark(upper.spot(s + r.w / full.w, t), lower.spot(1.0, 0.0), true, alpha, 0.0))
+}
+
+/// Where the route of the hovered or traced node meets each level that holds it.
+priv fn route_points(a: App, full: ui.Rect) -> Vec<(f32, f32)> {
+    let points: Vec<(f32, f32)> = []
+    let node = a.pointer.over ?? a.three_d.traced()
+    if node == NONE && (a.three_d.large || a.three_d.trace == .Overview) { return points }
+    for i in 0..a.three_d.layers.len() {
+        let layer: view Layer = a.three_d.layers[i]
+        let spot = if node == NONE {
+            if layer.branch == NONE { continue }
+            layer.anchor
+        } else {
+            if !a.disk.under(node, layer.root) { continue }
+            // Cells come after their frames, so the last one that holds the node is the smallest.
+            let found: Option<ui.Rect> = .None
+            for c in layer.tiles {
+                if c.node != REST && (c.depth == 0 || a.three_d.detail) && a.disk.under(node, c.node) { found = .Some(c.place.rect) }
+            }
+            let .Some(r) = found else { continue }
+            r
+        }
+        points.push(a.plane(i).point(spot, full))
+    }
+    points
+}
+
+priv fn route(a: App, mut v: ui.View<Msg>, points: Vec<(f32, f32)>, alpha: f32) {
+    if alpha <= 0.0 { return }
+    let turns = a.three_d.clock * 0.75
+    let phase = turns - std.f32.floor(turns)
+    for i in 1..points.len() { let _ = v.paint_rect(link_mark(points[i - 1], points[i], false, alpha, phase)) }
+    for p in points { let _ = v.paint_rect(marker_mark(p.0, p.1, alpha, phase)) }
+}
+
+priv fn hint(a: App, mut v: ui.View<Msg>, full: ui.Rect, alpha: f32) {
+    let text = if a.three_d.large { "Bright tiles are files from 1 GB up" } else { "Drag turns it   ·   Click opens   ·   Sizes compare within a layer" }
+    let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let short = fit(mut v, text, full.w - 16.0, f, .Middle)
+    let wide = v.measure_text(short, f)
+    let _ = v.paint_text(short, ui.PaintText { at: ui.Rect.new((full.w - wide) * 0.5, full.h - 24.0, wide + 4.0, 18.0), color: ink(BONE, alpha * 0.62), font: f })
+}
+
+/// Level, folder and size, left of the plane.
+priv fn caption(a: App, mut v: ui.View<Msg>, i: u64, m: P, full: ui.Rect, alpha: f32) {
+    let root = a.three_d.layers[i].root
+    let width = gutter(full.w) - 14.0
+    let y = m.spot(0.0, 0.5).1 - 27.0
+    let small = ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+    let name = ui.Font.sized(if full.w > 720.0 { 15.0 } else { 12.5 }, ui.FACE_SEMIBOLD)
+    let size = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let title = if root == 0 && a.context.whole { "This Mac" } else { a.disk.name(root) }
+    let short = fit(mut v, title, width, name, .Middle)
+    let bytes = if a.map.matches_only { a.disk.reclaimable(root) } else { a.disk.bytes(root) }
+    let _ = v.paint_text("DEPTH ${i + 1}", ui.PaintText { at: ui.Rect.new(8.0, y, width, 14.0), color: ink(0xff6a5c, alpha * 0.9), font: small })
+    let _ = v.paint_text(short, ui.PaintText { at: ui.Rect.new(8.0, y + 16.0, width + 4.0, 20.0), color: ink(BONE, alpha), font: name })
+    let _ = v.paint_text(size_text(bytes), ui.PaintText { at: ui.Rect.new(8.0, y + 38.0, width, 16.0), color: ink(BONE, alpha * 0.66), font: size })
+}
+
+/// Names on the larger cells of the top level.
+priv fn plates(a: App, mut v: ui.View<Msg>, i: u64, m: P, marks: Vec<(f32, f32)>, alpha: f32) {
+    let layer: view Layer = a.three_d.layers[i]
+    for c in layer.tiles {
+        if c.depth != 0 { continue }
+        name_plate(a, mut v, m, c, marks, alpha)
+    }
+}
+
+priv fn name_plate(a: App, mut v: ui.View<Msg>, m: P, c: Cell, marks: Vec<(f32, f32)>, alpha: f32) {
+    let u = c.place.rect.w / m.w * m.u
+    let h = c.place.rect.h / m.h * m.v
+    if u < 64.0 || h < 22.0 { return }
+    let two = h >= 46.0
+    let tall: f32 = if two { 33.0 } else { 18.0 }
+    // The widest level line through the middle of the slanted cell, less the lean over the plate.
+    let det = 1.0 - m.a * m.b
+    let across = u * det
+    let along = if m.a == 0.0 { across } else { std.num.min(across, h * det / m.a.abs()) }
+    let room = std.num.min(along - (m.b * tall).abs() - 8.0, 190.0)
+    if room < 48.0 { return }
+    let name = ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+    let small = ui.Font.sized(10.5, ui.FACE_REGULAR)
+    let label = if c.node == REST { "Small files" } else { chain_name(a.disk, c) }
+    let text = fit(mut v, label, room - 10.0, name, .Middle)
+    if text == "" { return }
+    let bytes = if two { size_text(c.bytes) } else { "" }
+    let wide = std.num.max(v.measure_text(text, name), v.measure_text(bytes, small)) + 10.0
+    if wide > room { return }
+    let s = (c.place.rect.x + c.place.rect.w * 0.5) / m.w
+    // Near the far edge, else near the near edge, so that the plate leaves the route marker free.
+    let lift = std.num.min((tall * 0.5 + 4.0) / h, 0.5)
+    for place in [lift, 1.0 - lift] {
+        let (x, y) = m.spot(s, (c.place.rect.y + c.place.rect.h * place) / m.h)
+        let at = ui.Rect.new(x - wide * 0.5, y - tall * 0.5, wide, tall)
+        let covers = false
+        for p in marks {
+            if p.0 > at.x - 9.0 && p.0 < at.x + at.w + 9.0 && p.1 > at.y - 9.0 && p.1 < at.y + at.h + 9.0 { covers = true }
+        }
+        if covers { continue }
+        let _ = v.paint_rect(ui.PaintRect { at, radius: 5.0, fill: ink(BG, alpha * 0.82) })
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(at.x + 5.0, at.y + 2.0, wide - 6.0, 15.0), color: ink(BONE, alpha), font: name })
+        if two { let _ = v.paint_text(bytes, ui.PaintText { at: ui.Rect.new(at.x + 5.0, at.y + 17.0, wide - 6.0, 14.0), color: ink(BONE, alpha * 0.7), font: small }) }
+        return
+    }
+}

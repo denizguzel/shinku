@@ -1,0 +1,55 @@
+/// The bar of the used space, and the filters for size and age.
+namespace shinku
+
+/// How much of a bar `w` wide is used space that stays, and how much of it is red.
+fn bar_widths(a: App, used: f64, w: f32) -> (f32, f32) {
+    let volume = a.context.whole && a.context.volume.total > 0
+    let all = if volume { a.context.volume.total.to_f64() } else { std.num.max(used, 1.0) }
+    // While the disk is read, the volume knows more than is counted so far, so only that counts.
+    let taken = if volume && !a.reading() { (a.context.volume.total - a.context.volume.free).to_f64() } else { used }
+    let bad = std.num.min(a.looks.total, taken)
+    let kept = std.num.clamp((taken - bad) / all, 0.0, 1.0)
+    ((w.to_f64() * kept).to_f32(), (w.to_f64() * bad / all).to_f32())
+}
+
+priv fn space_bar(a: App, mut v: ui.View<Msg>, w: f32) {
+    let used = a.disk.bytes(0)
+    let (kept, red) = bar_widths(a, used.to_f64(), w)
+    let track = v.style(ui.Style { radius: 6.0, clip_children: true, bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(0x382c2e, 1.0)) })
+    v.stack("track", ui.Box { w: .Fixed(w), h: .Fixed(12.0), style: track }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, kept, 12.0), fill: ink(0x6b5a58, 1.0) })
+        if red > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(kept, 0.0, red, 12.0), fill: ink(0xf0223c, 1.0) }) }
+    }
+    gap(mut v, "tubeGap", 7.0)
+    let text = if a.context.whole && a.context.volume.total > 0 { "${size_text(a.context.volume.free)} free of ${size_text(a.context.volume.total)}" }
+        else { "${size_text(used)} in ${a.disk.name(0)}" }
+    let short = fit(mut v, text, w, ui.Font.sized(12.5, ui.FACE_REGULAR), .Middle)
+    say(mut v, "space", short, 12.5, ui.FACE_REGULAR, 0.62)
+}
+
+priv fn size_filter(a: App, mut v: ui.View<Msg>, w: f32) {
+    // The middle label is the longest, so it gets more room than the others.
+    let each = (w - 6.0) / 5.0 - 3.0
+    range_row(mut v, "Minimum size", w) { mut v =>
+        for (i, name) in [(0u64, "Any"), (1u64, "10 MB"), (2u64, "100 MB"), (3u64, "1 GB"), (4u64, "5 GB")] {
+            small_button(mut v, name, name, if i == 2 { each + 15.0 } else { each }, 25.0, a.list.filters.size == i, .List(.Size(i)))
+        }
+    }
+}
+
+priv fn age_filter(a: App, mut v: ui.View<Msg>, w: f32) {
+    let each = (w - 6.0) / 5.0
+    range_row(mut v, "Not changed for", w) { mut v =>
+        for (i, name) in [(0u64, "Any"), (1u64, "1 mo"), (2u64, "3 mo"), (3u64, "6 mo"), (4u64, "1 yr")] {
+            small_button(mut v, name, name, each, 25.0, a.list.filters.age == i, .List(.Age(i)))
+        }
+    }
+}
+
+/// A heading above a tray of five choices.
+priv fn range_row(mut v: ui.View<Msg>, heading: str, w: f32, choices: |mut ui.View<Msg>| -> ()) {
+    v.col(heading, ui.Box { w: .Fixed(w), gap: 5.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+        say(mut v, "title", heading, 12.0, ui.FACE_SEMIBOLD, 0.82)
+        v.row("segments", tray(mut v, w, 9.0)) { mut v => choices(mut v) }
+    }
+}

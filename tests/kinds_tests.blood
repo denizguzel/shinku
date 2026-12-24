@@ -1,0 +1,50 @@
+/// The categories: their order, their words and what each may do.
+namespace shinku
+
+test "an app cache is titled by its app, not by its inner folder" {
+    let d = Disk.new("/x", 0)
+    for (id, name) in [(0u32, "Cursor"), (1, "Cache"), (2, "Cache_Data")] {
+        let level = Batch.new()
+        level.add_child(id + 1, std.bytes.of_str(name).view_of(), true, 0, 0)
+        level.folders.push(ListedFolder { id, changed: 0, markers: 0, children: Span { end: 1 } })
+        d.merge(move level)
+    }
+    assert title(d, Item { node: 3, kind: .Caches }) == "Cursor"
+}
+
+test "every kind has its place, its name and the way to get it back" {
+    let words = [
+        ("node_modules", "Run npm install to get it back"), ("Rust builds", "Run cargo build to get it back"), ("Web builds", "The next build brings it back")
+        ("Python envs", "A new venv brings it back"), (".NET builds", "Run dotnet build to get it back"), ("Go caches", "Run go build to get it back")
+        ("Java builds", "The next build brings it back"), ("Flutter builds", "Run flutter build to get it back"), ("CMake builds", "Run cmake to get it back")
+        ("Game engines", "The engine builds it again, which can take long"), ("Other builds", "The next build brings it back")
+        ("Terraform", "Run terraform init to get it back"), ("Package downloads", "The next install brings it back"), ("Xcode", "The next build brings it back")
+        ("AI models", "A new download brings it back"), ("Editors and IDEs", "The editor makes it again"), ("Browsers", "Pages load it again")
+        ("Game launchers", "The launcher downloads it again"), ("Shader caches", "Games and apps compile it again"), ("Offline media", "The app must download it again")
+        ("App caches", "The app creates it again when needed"), ("Unknown caches", "In a cache folder, but Shinku does not know it. Look inside first")
+        ("Installers and updates", "Only needed until the update is installed"), ("Logs and crash reports", "Only needed to look into a problem")
+        ("Temporary files", "Left behind for a week or longer"), ("Trash", "Takes space until you empty the Trash"), ("Git worktrees", "Look for local changes and a pull request")
+    ]
+    assert KINDS.len() == KIND_COUNT && words.len() == KIND_COUNT
+    for i in 0..KIND_COUNT {
+        let k = KINDS[i]
+        assert k.ix() == i && k.bit() == 1u32 << i.to_u32()
+        let (label, remedy) = words[i]
+        assert k.label() == label && k.remedy() == remedy
+    }
+}
+
+test "the Trash and worktrees are never removed, and only builds take their age from the project" {
+    for k in KINDS { assert k.removable() == (k != .Trash && k != .Tree) }
+    let project: Vec<Kind> = [.Node, .Rust, .Web, .Python, .Dotnet, .Java, .Flutter, .Cpp, .Engine, .Builds, .Terraform]
+    let shared: Vec<Kind> = [.Packages, .Models, .Editors, .Browsers, .Games, .Shaders, .Offline, .Caches, .Unknown, .Updates, .Logs]
+    let in_project: u64 = 0
+    let by_app: u64 = 0
+    for k in KINDS {
+        if k.in_project() { in_project += 1 }
+        if k.by_app() { by_app += 1 }
+    }
+    assert in_project == project.len() && by_app == shared.len()
+    for k in project { assert k.in_project() }
+    for k in shared { assert k.by_app() }
+}

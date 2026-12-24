@@ -1,0 +1,224 @@
+/// The 3D view: what it traces, what a click on a layer means, and what it must never do.
+namespace shinku
+
+/// One listed folder with loose bytes and the entries given as (id, name, is a folder, bytes).
+priv fn listing(id: u32, loose: u64, kids: Vec<(u32, str, bool, u64)>) -> Batch {
+    let batch = Batch.new()
+    let count: u32 = 0
+    for (kid, name, dir, bytes) in kids {
+        batch.add_child(kid, std.bytes.of_str(name).view_of(), dir, bytes, 0)
+        count += 1
+    }
+    batch.folders.push(ListedFolder { id, small_bytes: loose, files: 1, changed: 0, markers: 0, children: Span { end: count } })
+    batch
+}
+
+/// A 1280x800 window over `disk`, with the 3D view available.
+priv fn layered_app(move disk: Disk) -> App {
+    let a = App.new("/x", move disk)
+    a.resize(1280.0, 800.0)
+    a.scan_merged(false)
+    a.three_d.enabled = true
+    a
+}
+
+priv fn frames(mut a: App, n: u64) {
+    for _ in 0..n { let _ = a.advance(0.02) }
+}
+
+/// Two nested folders, the outer one holding little of its own.
+priv fn nested_app() -> App {
+    let disk = Disk.new("/x", 0)
+    disk.merge(one(0, 1, 0))
+    disk.merge(listing(1, 7_000_000, [(2, "deep", true, 0)]))
+    disk.merge(listing(2, 20_000_000, []))
+    disk.finish()
+    layered_app(move disk)
+}
+
+/// Folder 1 holds the files given, as (id, bytes), and nothing else.
+priv fn files_app(files: Vec<(u32, u64)>) -> App {
+    let disk = Disk.new("/x", 0)
+    disk.merge(one(0, 1, 0))
+    let kids: Vec<(u32, str, bool, u64)> = []
+    for (id, bytes) in files { kids.push((id, "file$id.bin", false, bytes)) }
+    disk.merge(listing(1, 0, kids))
+    disk.finish()
+    layered_app(move disk)
+}
+
+test "a click on a layer names the folder drawn there, and folding leaves nothing behind" {
+    let a = nested_app()
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 60)
+    assert a.three_d.layers.len() == 2
+    let at = a.plane(1).point(a.three_d.layers[1].anchor, a.map_rect())
+    assert a.layer_hit(at.0, at.1, false) == Option.Some(2u32)
+    a.act(.ThreeD(.Show(false)))
+    frames(mut a, 60)
+    assert a.three_d.spread == 0.0 && a.three_d.layers.is_empty()
+}
+
+test "a tile of the last layer is picked at any tilt, with or without file detail" {
+    let a = nested_app()
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 60)
+    for turn in [-0.5f32, 0.0, 0.5] {
+        for detail in [true, false] {
+            a.three_d.turn = turn
+            a.three_d.detail = detail
+            a.restack()
+            let last = a.three_d.layers.len() - 1
+            let tile = a.three_d.layers[last].tiles[0]
+            assert tile.node == 2
+            let at = a.plane(last).point(tile.place.drawn, a.map_rect())
+            assert a.layer_hit(at.0, at.1, true) == Option.Some(2u32)
+            assert a.layer_hit(at.0, at.1, false) == Option.Some(2u32)
+        }
+    }
+    assert a.layer_hit(-5000.0, -5000.0, true).is_none()
+}
+
+test "the small files of a layer are not a folder to open" {
+    let disk = Disk.new("/x", 0)
+    disk.merge(one(0, 1, 0))
+    disk.merge(listing(1, 0, [(2, "mixed", true, 0)]))
+    disk.merge(listing(2, 30_000_000, [(3, "one.bin", false, 3_000_000)]))
+    disk.finish()
+    let a = layered_app(move disk)
+    a.open_folder(2)
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 60)
+    let found = false
+    for tile in a.three_d.layers[0].tiles {
+        if tile.node != REST { continue }
+        let at = a.plane(0).point(tile.place.drawn, a.map_rect())
+        assert a.layer_hit(at.0, at.1, true).is_none() && a.layer_hit(at.0, at.1, false).is_none()
+        found = true
+    }
+    assert found
+}
+
+test "no more than three layers are stacked" {
+    let disk = Disk.new("/x", 0)
+    disk.merge(one(0, 1, 0))
+    for i in 1..5u32 { disk.merge(listing(i, 5_000_000, [(i + 1, "in$i", true, 0)])) }
+    disk.merge(listing(5, 40_000_000, []))
+    disk.finish()
+    let a = layered_app(move disk)
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 60)
+    assert a.three_d.layers.len() == 3
+}
+
+test "the five largest files are listed, largest first" {
+    let a = files_app([(2, 4_000_000), (3, 9_000_000), (4, 3_000_000), (5, 12_000_000), (6, 5_000_000), (7, 7_000_000), (8, 6_000_000)])
+    a.act(.ThreeD(.Show(true)))
+    assert a.three_d.files.len() == 5 && a.three_d.traced() == 5
+    let expected: Vec<u32> = [5, 3, 7, 8, 6]
+    for i in 0..5u64 { assert a.three_d.files[i] == expected[i] }
+}
+
+test "the large view starts at a gigabyte" {
+    let a = files_app([(2, 1_000_000_000), (3, 999_999_999), (4, 5_000_000)])
+    a.act(.ThreeD(.Show(true)))
+    a.act(.ThreeD(.Large))
+    assert a.three_d.files.len() == 1 && a.three_d.files[0] == 2 && a.three_d.traced() == 2
+    a.act(.ThreeD(.Large))
+    assert a.three_d.files.len() == 3
+}
+
+test "tracing follows the filters and never asks for a removal" {
+    let disk = Disk.new("/x", 0)
+    disk.merge(one(0, 1, 0))
+    disk.merge(listing(1, 5_000_000, [(2, "a.bin", false, 4_000_000), (3, "b.bin", false, 9_000_000)]))
+    disk.add_item(Item { node: 1, kind: .Node })
+    disk.measure(Filters {}, 0)
+    let a = App.new("/x", move disk)
+    a.choice = .Folder(1)
+    a.removal.mode = .Bin
+    a.resize(900.0, 640.0)
+    a.scan_merged(false)
+    a.three_d.enabled = true
+    a.removal.confirmation = .Some(Confirmation { target: .Folder(1), mode: a.removal.mode, wait: 0.0 })
+    a.act(.ThreeD(.Show(true)))
+    assert !confirmation_pending(a) && a.three_d.files.len() == 2 && a.three_d.traced() == 3
+    a.act(.ThreeD(.Trace(2)))
+    assert a.three_d.traced() == 2 && !confirmation_pending(a)
+    a.act(.List(.Category(.Rust)))
+    assert a.three_d.files.is_empty() && a.three_d.traced() == NONE
+    a.act(.List(.Reset))
+    a.act(.ThreeD(.Large))
+    assert a.three_d.files.is_empty()
+    a.act(.ThreeD(.Large))
+    a.act(.ThreeD(.Pause))
+    frames(mut a, 60)
+    assert a.three_d.clock == 0.0 && a.three_d.spread == 1.0
+    a.act(.Map(.Press { x: 200.0, y: 200.0 }))
+    a.act(.Map(.Hover { x: 35.0, y: 200.0 }))
+    a.act(.Map(.Release { x: 35.0, y: 200.0 }))
+    assert a.three_d.turn < 0.0 && a.picked().is_none()
+    a.act(.ThreeD(.Replay))
+    frames(mut a, 110)
+    assert a.three_d.is_open() && !a.three_d.paused && a.three_d.spread == 1.0
+    assert !confirmation_pending(a) && a.outbox.jobs.is_empty()
+    a.act(.Scan(.Rescan))
+    assert a.three_d.is_open() && a.three_d.layers.is_empty() && a.three_d.traced() == NONE
+    assert a.outbox.jobs.len() == 1 && a.outbox.jobs[0] is .Scan
+}
+
+test "replay starts the clock again" {
+    let a = nested_app()
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 120)
+    let before = a.three_d.clock
+    a.act(.ThreeD(.Replay))
+    frames(mut a, 60)
+    assert a.three_d.is_open() && a.three_d.spread > 0.0 && a.three_d.clock < before
+}
+
+test "without 3D support the view stays flat" {
+    let a = nested_app()
+    a.three_d.enabled = false
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 10)
+    assert !a.three_d.is_open() && a.three_d.spread == 0.0 && a.three_d.layers.is_empty()
+}
+
+test "the first breadcrumb drops the traced file" {
+    let disk = Disk.new("/", 0)
+    disk.merge(one(0, 1, 0))
+    disk.merge(one(1, 2, 0))
+    disk.merge(listing(2, 0, [(3, "clip.bin", false, 9_000_000)]))
+    disk.finish()
+    let a = App.new("/", move disk)
+    a.context.whole = true
+    a.resize(900.0, 640.0)
+    a.scan_merged(false)
+    a.three_d.enabled = true
+    a.act(.ThreeD(.Show(true)))
+    frames(mut a, 60)
+    assert a.map.focus == 0 && a.three_d.traced() == 3
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let x: f32 = if std.os.target_os() == 1 { 230.0 } else { 142.0 }
+    for round in 0..2u64 {
+        if round == 1 {
+            a.act(.Map(.Go(1)))
+            a.act(.ThreeD(.Trace(3)))
+        }
+        a.act(.ThreeD(.PickTraced))
+        assert a.picked() == Option.Some(3u32) && !confirmation_pending(a)
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Down { x, y: 25.0 }, draw, test_action)
+        scene.input_with(mut a, .Up { x, y: 25.0 }, draw, test_action)
+        assert a.map.focus == 0 && a.picked().is_none() && !confirmation_pending(a)
+        assert a.three_d.is_open() && a.three_d.traced() == NONE && a.three_d.layers.len() == 1
+        a.act(.List(.Size(1)))
+        a.act(.List(.MatchesOnly(false)))
+        assert a.three_d.traced() == NONE && a.three_d.files.len() == 1 && a.list.filters.size == 1
+        a.act(.ThreeD(.Trace(3)))
+        assert a.three_d.traced() == 3 && a.three_d.layers.len() > 1
+        a.act(.List(.Size(0)))
+    }
+}

@@ -1,0 +1,95 @@
+/// The map of one folder: its cells, the way from another folder, and the sizes of the window's parts.
+namespace shinku
+
+pub const PANEL_W: f32 = 340.0
+pub const TOP_H: f32 = 100.0
+pub const FOOT_H: f32 = 40.0
+pub const PAD: f32 = 16.0
+
+/// The zoom between two folders. At rest `progress` is 1 and there is no other map.
+pub struct Zoom {
+    /// The map that is left.
+    previous: Vec<Cell> = []
+    /// The cell of the inner folder on the map of the outer one.
+    anchor: ui.Rect = ui.Rect.zero()
+    inward: bool = true
+    progress: f32 = 1.0
+}
+
+pub struct MapView {
+    /// The folder that the map shows.
+    focus: u32 = 0
+    cells: Vec<Cell> = []
+    zoom: Zoom = Zoom {}
+    /// The areas show only what matches the filters.
+    matches_only: bool = false
+    /// Seconds until the map closes the gap of a removed folder.
+    closing: f32 = 0.0
+}
+
+/// Ends a zoom at once.
+fn MapView.end_zoom(mut m: MapView) {
+    m.zoom.progress = 1.0
+    m.zoom.previous.clear()
+}
+
+pub fn App.map_size(a: App) -> (f32, f32) {
+    (std.num.max(a.window.w - PANEL_W - PAD, 100.0), std.num.max(a.window.h - TOP_H - FOOT_H, 100.0))
+}
+
+fn App.map_rect(a: App) -> ui.Rect {
+    let (w, h) = a.map_size()
+    ui.Rect.new(0.0, 0.0, w, h)
+}
+
+/// The window calls this every frame.
+pub fn App.resize(mut a: App, w: f32, h: f32) {
+    if w == a.window.w && h == a.window.h { return }
+    a.window = WindowSize { w, h }
+    a.map.end_zoom()
+    a.lay_out(false)
+    a.list.page = 0
+    // No glide: the map follows the edge of the window.
+    for c in mut a.map.cells { c.place.drawn = c.place.rect; c.place.now = c.place.rest }
+}
+
+/// Builds the cells again. A folder that was on the map keeps its liquid and glides from where it was.
+/// `changed` says that the data changed, not only the size.
+fn App.lay_out(mut a: App, changed: bool) {
+    let (w, h) = a.map_size()
+    let next = cells(a.disk, a.map.focus, w, h, a.map.matches_only)
+    let drawn: std.Map<u32, u32> = std.Map.new()
+    for i in 0..a.map.cells.len() {
+        if a.map.cells[i].node != REST { drawn.insert(a.map.cells[i].outer, i.to_u32()) }
+    }
+    // In list order, so that a frame is in place before its content.
+    for i in 0..next.len() {
+        let c = next[i]
+        let around = frame_of(next, c.frame, w, h, false)
+        if c.node != REST {
+            let j = drawn.get(c.outer) ?? NONE
+            if j != NONE {
+                let old = a.map.cells[j.to_u64()]
+                c.opacity = old.opacity
+                c.liquid = old.liquid
+                c.place.now = part_of(old.place.drawn, around)
+            }
+        }
+        c.place.drawn = part_in(c.place.now, around)
+        next[i] = c
+    }
+    a.map.cells = move next
+    if changed { a.refresh_layers() } else { a.restack() }
+    a.aim()
+}
+
+/// Sets how full each cell should be, without building the cells again: a removed folder empties
+/// before the map closes its gap.
+fn App.aim(mut a: App) {
+    for i in 0..a.map.cells.len() {
+        let c = a.map.cells[i]
+        if c.node == REST { continue }
+        let whole = if a.map.matches_only { c.bytes } else { a.disk.bytes(c.node) }
+        a.map.cells[i].liquid.target = if whole == 0 { 0.0 } else { (a.disk.reclaimable(c.node).to_f64() / whole.to_f64()).to_f32() }
+    }
+}

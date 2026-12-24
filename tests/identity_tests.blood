@@ -1,0 +1,63 @@
+/// A folder that is not the one that was scanned stays.
+namespace shinku
+
+priv const IDENTITY_CHANGES: u64 = 6
+
+/// What happens to the scanned folder before the removal runs. Change 0 is nothing.
+priv fn tamper(change: u64, root: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let away = "$root/away"
+    match change {
+        1 => {
+            // Another folder of the same name, with a time to tell them apart even on a coarse clock.
+            assert run_tool("mv", [path.clone(), away.clone()]) == ""
+            put("$path/file")?
+        }
+        2 => assert run_tool("mv", [path.clone(), away.clone()]) == ""
+        3 => assert run_tool("touch", ["-m", "-t", "200101010000", path.clone()]) == ""
+        4 => {
+            assert run_tool("mv", [path.clone(), away.clone()]) == ""
+            std.sys.Fs.write(path, Vec.filled<u8>(3, 7))?
+        }
+        5 => {
+            assert run_tool("mv", [path.clone(), away.clone()]) == ""
+            assert run_tool("ln", ["-s", away.clone(), path.clone()]) == ""
+        }
+        _ => {}
+    }
+}
+
+test "a folder that was replaced, moved or changed since the scan is not removed" {
+    // The tools that change the folder here are those of Unix.
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, Remover, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for change in 0..IDENTITY_CHANGES {
+            let dir = std.r#test.TempDir.with_prefix("shinku")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.path()
+            put("$root/.next/file")?
+            let a = App.new(root.clone(), read_disk(root))
+            a.removal.mode = .Forever
+            a.removal.home = "/home/x"
+            a.scan_merged(false)
+            let node = a.disk.items[0].node
+            assert a.kept(node) == ""
+            start_removal(mut a, node)
+            let path = a.disk.path(node)
+            let scanned = a.disk.identity(node)
+            tamper(change, root, path)?
+            // Always for good: should the check fail, only this test's own folder is touched.
+            let problem = remove_folder(path, scanned, true, "/home/x", "")
+            if change == 0 {
+                assert problem == "" && !(std.sys.Fs.exists(path) ?? true)
+                continue
+            }
+            assert problem != ""
+            let kept = if change == 1 || change == 3 { "$path/file" } else if change == 2 || change == 4 || change == 5 { "$root/away/file" } else { path.clone() }
+            assert std.sys.Fs.exists(kept) ?? false
+            if change == 1 { assert std.sys.Fs.exists("$root/away/file") ?? false }
+            let all = a.disk.bytes(0)
+            a.take(.Removed { node, problem: problem.clone() })
+            assert a.idle() && a.panel.note == problem && a.disk.bytes(0) == all && a.disk.can_remove(node)
+        }
+    }
+}

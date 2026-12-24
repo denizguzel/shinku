@@ -1,0 +1,24 @@
+name: Set up Blood
+description: Puts the Blood compiler on PATH and its licenses in $BLOOD_LICENSES.
+runs:
+  using: composite
+  steps:
+    - name: Download Blood 0.0.22
+      shell: bash
+      run: |
+        set -eu
+        case "$RUNNER_OS" in
+          Linux) name=linux-x86_64 sum=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
+          macOS) name=macos-arm64 sum=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 ;;
+          *) echo "No Blood for $RUNNER_OS" >&2; exit 1 ;;
+        esac
+        dir="$RUNNER_TEMP/blood"
+        mkdir -p "$dir/licenses"
+        curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-$name.tar.gz" -o "$dir/dist.tgz"
+        echo "$sum  $dir/dist.tgz" | shasum -a 256 -c
+        tar -xzf "$dir/dist.tgz" -C "$dir"
+        cp "$dir/LICENSE" "$dir/licenses/Blood-LICENSE.txt"
+        cp "$dir/THIRD-PARTY-NOTICES.md" "$dir/UNICODE-LICENSE.txt" "$dir/licenses/"
+        echo "$dir" >> "$GITHUB_PATH"
+        echo "BLOOD_STD_STORE=$dir/std-store" >> "$GITHUB_ENV"
+        echo "BLOOD_LICENSES=$dir/licenses" >> "$GITHUB_ENV"

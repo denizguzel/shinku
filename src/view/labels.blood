@@ -1,0 +1,80 @@
+/// The names and sizes on the cells of the map.
+namespace shinku
+
+/// The name of a cell, with the folders that share it: those from `top` down to `node`.
+priv fn chain_name(d: Disk, c: Cell) -> str {
+    let name = d.name(c.node)
+    let at = c.node
+    // The folders above a WSL mount point only have an id for a name.
+    while at != c.outer && d.mount_at(at).is_none() {
+        at = d.parent(at)
+        name = "${d.name(at)}/$name"
+    }
+    name
+}
+
+priv fn write(mut v: ui.View<Msg>, s: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, alpha: f32) {
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect.new(x, y, w, h), color: ink(BONE, alpha), font })
+}
+
+/// A large cell of a cleanup item gets a card about it. Every other cell gets its name.
+priv fn label(a: App, mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32) {
+    if !c.group && c.node != REST && r.w > 174.0 && r.h > 111.0 && a.disk.reclaimable(c.node) > 0 {
+        if a.disk.item_at(c.node) is .Some(ix) {
+            card_label(a, mut v, c, a.disk.items[ix], r, alpha)
+            return
+        }
+    }
+    name_label(a, mut v, c, r, alpha)
+}
+
+/// What the item is, how old it is and its size in large figures, at the foot of the cell.
+priv fn card_label(a: App, mut v: ui.View<Msg>, c: Cell, item: Item, r: ui.Rect, alpha: f32) {
+    let large = r.w > 260.0 && r.h > 150.0
+    let x = r.x + 14.0
+    let wide = r.w - 28.0
+    let y = r.y + r.h - (if large { 100.0 } else { 85.0 })
+    let head = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    write(mut v, fit(mut v, title(a.disk, item), wide, head, .Middle), x, y, wide, 20.0, head, alpha)
+    let detail = if item.kind == .Tree { "Git worktree" } else { a.disk.name(c.node) }
+    // Ages are only right once the whole project was read.
+    let age = if a.reading() { "" } else { "  ·  ${age_text(item.age_days(a.disk.now))}" }
+    let small = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    write(mut v, fit(mut v, "$detail$age", wide, small, .Middle), x, y + 20.0, wide, 18.0, small, alpha * 0.80)
+    write(mut v, size_text(c.bytes), x, y + 39.0, wide, 46.0, ui.Font.sized(if large { 36.0 } else { 24.0 }, SERIF), alpha)
+}
+
+/// The name, with the size beside it or below it where there is room.
+priv fn name_label(a: App, mut v: ui.View<Msg>, c: Cell, r: ui.Rect, alpha: f32) {
+    let outer = c.depth == 0
+    let size: f32 = if outer { 12.5 } else if !c.group && r.w > 140.0 && r.h > 80.0 { 13.0 } else { 11.0 }
+    let font = ui.Font.sized(size, if c.group { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let inset: f32 = if !c.group { 7.0 } else if outer { 9.0 } else { 6.0 }
+    // A full cell has its surface near the top, so the name goes below it.
+    let drop: f32 = if c.group { if outer { 6.0 } else { 3.5 } } else if c.liquid.level > 0.5 { air(r.h) + 6.0 } else { 5.0 }
+    let left = r.x + inset
+    let top = r.y + drop
+
+    let figure = size_text(c.bytes)
+    let figure_font = ui.Font.sized(if size > 12.0 { 11.5 } else { 10.0 }, ui.FACE_REGULAR)
+    let figure_w = v.measure_text(figure, figure_font)
+    let room = r.x + r.w - left - 7.0
+    let beside = c.group && room > figure_w + 60.0
+
+    let name = if c.node != REST { chain_name(a.disk, c) } else if a.map.matches_only { "other matches" } else { "small files" }
+    let short = fit(mut v, name, if beside { room - figure_w - 10.0 } else { room }, font, .Middle)
+    // Half of "small files" says nothing.
+    if short == "" || c.node == REST && short != name { return }
+
+    let bright: f32 = if c.node == REST { 0.38 }
+        else if c.group { if outer { 0.92 } else { 0.62 } }
+        else if c.liquid.level > 0.5 { 1.0 }
+        else { 0.74 }
+    let line = 1.35 * size
+    write(mut v, short, left, top, room + 6.0, line, font, alpha * bright)
+    if beside {
+        write(mut v, figure, r.x + r.w - 8.0 - figure_w, top + 0.5, figure_w + 2.0, line, figure_font, alpha * bright * 0.62)
+    } else if !c.group && top + 2.0 * line < r.y + r.h && room > figure_w {
+        write(mut v, figure, left, top + line, room + 6.0, line, figure_font, alpha * bright * 0.84)
+    }
+}

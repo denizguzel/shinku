@@ -1,0 +1,55 @@
+/// The names and paths of nodes.
+namespace shinku
+
+/// The stored name. The root has none.
+fn Disk.raw_name(d: Disk, node: u32) -> [u8] {
+    let n = d.nodes[node.to_u64()]
+    d.names.view_range(n.name_at.to_u64(), n.name_at.to_u64() + n.name_len.to_u64())
+}
+
+pub fn Disk.name(d: Disk, node: u32) -> str {
+    if node != 0 { return std.text.from_utf8_lossy(d.raw_name(node)) }
+    // A root like "C:/" or "/" has no last part.
+    if d.root.ends_with("/") { d.root.clone() } else { last_part(d.root) }
+}
+
+fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// The full path. Below a WSL disk it starts where Windows finds the files of the distribution.
+pub fn Disk.path(d: Disk, node: u32) -> str {
+    let names: Vec<str> = []
+    let at = node
+    let base = d.root.clone()
+    while at != 0 {
+        if d.mount_at(at) is .Some(m) { base = d.mounts[m].place.clone(); break }
+        names.push(d.name(at))
+        at = d.parent(at)
+    }
+    join_names(move base, names)
+}
+
+/// The path from the root down, with every folder by its shown name.
+pub fn Disk.below(d: Disk, node: u32) -> str {
+    let names: Vec<str> = []
+    let at = node
+    while at != 0 {
+        names.push(d.name(at))
+        at = d.parent(at)
+    }
+    if names.is_empty() { "" } else { join_names("", names) }
+}
+
+/// Adds the names, last first, to `base`.
+priv fn join_names(move base: str, names: Vec<str>) -> str {
+    let path = move base
+    let left = names.len()
+    while left > 0 {
+        left -= 1
+        if left + 1 < names.len() || !path.ends_with("/") { path.push("/") }
+        path.push(names[left])
+    }
+    path
+}

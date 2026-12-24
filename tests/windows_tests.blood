@@ -1,0 +1,77 @@
+namespace shinku
+
+priv fn poke(mut b: std.bytes.Bytes, at: u64, value: u64, width: u64) {
+    let into: [u8] = b.slice_mut(at, at + width)
+    for i in 0..width { into[i] = ((value >> (8 * i)) & 0xFF).to_u8() }
+}
+
+/// One `FILE_ID_BOTH_DIR_INFO` record at `at`, without its name.
+priv fn record(mut b: std.bytes.Bytes, at: u64, next: u64, attrs: u64, length: u64, bytes: u64, id: u64) {
+    poke(mut b, at, next, 4)
+    // 1970-01-01 00:00:01 as a FILETIME.
+    poke(mut b, at + 24, 0x019D_B1DE_D5D7_1680, 8)
+    poke(mut b, at + 40, length, 8)
+    poke(mut b, at + 48, bytes, 8)
+    poke(mut b, at + 56, attrs, 4)
+    poke(mut b, at + 60, 4, 4)
+    poke(mut b, at + 96, id, 8)
+}
+
+test "a Windows directory entry gives the allocated size, the file id and what it hides" {
+    let b = std.bytes.Bytes.zeroed(112 * 4)
+    record(mut b, 0, 112, 0x20, 3_000_000, 3_002_368, 77)
+    // A sparse file may take nothing; a CompactOS file only seems to.
+    record(mut b, 112, 112, 0x220, 4096, 0, std.u64.MAX)
+    record(mut b, 224, 112, 0x20, 4096, 0, 5)
+    record(mut b, 336, 0, 0x10, 0, 0, 6)
+    let raw: [u8] = b.view_of()
+    let first = win_entry(raw, 0, WIN_ID_NAME)
+    assert first.next == 112 && first.name_from == 104 && first.name_to == 108
+    assert first.bytes == 3_002_368 && first.file_id == 77 && first.changed == 1 && first.kind == .File && !first.packed
+    let sparse = win_entry(raw, 112, WIN_ID_NAME)
+    assert sparse.bytes == 0 && sparse.file_id == 0 && !sparse.packed
+    assert win_entry(raw, 224, WIN_ID_NAME).packed
+    let last = win_entry(raw, 336, WIN_ID_NAME)
+    assert last.next == 0 && last.kind == .Folder && !last.packed
+    // The layout without ids starts the name where the short name would be.
+    let plain = win_entry(raw, 0, WIN_PLAIN_NAME)
+    assert plain.name_from == 68 && plain.file_id == 0 && plain.bytes == 3_002_368
+}
+
+test "shared files reach the tree once, whatever their size" {
+    let walker = Scan.new()
+    defer (move walker).close()
+    let folder = Work { id: 0, path: std.bytes.Bytes.new() }
+    let listing = Batch.new()
+    let entry = ListedFolder { id: 0, changed: 0, markers: 0 }
+    let name = std.bytes.of_str("f")
+    // Each shared space is met under two names: a small one of 512 bytes and one large enough for a node.
+    for (bytes, key) in [(512u64, 21u64), (512, 21), (3_000_000, 22), (3_000_000, 22)] {
+        walker.add_file(folder, name.view_of(), bytes, 40, .Some(key), mut listing, mut entry)
+    }
+    walker.add_file(folder, name.view_of(), 300, 70, .None, mut listing, mut entry)
+    walker.add_file(folder, name.view_of(), BIG_FILE, 50, .None, mut listing, mut entry)
+    assert entry.files == 6 && entry.small_bytes == 300 && entry.changed == 70
+    assert listing.children.len() == 3 && listing.shared.len() == 4
+    entry.children.end = listing.children.len().to_u32()
+    entry.shared.end = listing.shared.len().to_u32()
+    listing.folders.push(entry)
+    let tree = Disk.new("/srv", 0)
+    tree.merge(move listing)
+    assert tree.files == 6 && tree.bytes(0) == 300 + 512 + 3_000_000 + BIG_FILE
+}
+
+/// 1440 x 900 points at 125%, with a resize border of 10 pixels.
+priv fn title_at(x: i32, y: i32, control: i32) -> i32 { title_hit(x, y, 1800, 10, 120, control) }
+
+test "the header drags the window, resizes at the top and leaves its controls and buttons alone" {
+    assert title_at(2, 3, 0) == 13 && title_at(900, 3, 0) == 12 && title_at(1798, 3, 1) == 14
+    // Minimize, maximize and close, 46 x 32 points each.
+    assert title_at(1628, 20, 0) == 8 && title_at(1686, 20, 0) == 9 && title_at(1799, 39, 0) == 20
+    // Empty header drags, a button or a link in it does not.
+    assert title_at(500, 30, 0) == 2 && title_at(500, 30, 1) == 1
+    // Under the header row, and under the buttons on the panel's side.
+    assert title_at(500, 70, 0) == 1 && title_at(1500, 30, 0) == 2 && title_at(1799, 45, 0) == 1
+    // Maximized, the top edge does not resize and close reaches the corner.
+    assert title_hit(1535, 0, 1536, 0, 96, 0) == 9 + 11
+}

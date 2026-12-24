@@ -1,0 +1,96 @@
+/// Lists a folder on macOS with `getattrlistbulk`, which gives names and metadata together.
+namespace shinku
+
+/// `struct attrlist`: which attributes to return.
+@repr(C) @derive(Copy) priv struct Want { bitmapcount: u16, reserved: u16, common: u32, vol: u32, dir: u32, file: u32, fork: u32 }
+
+// The attributes from <sys/attr.h>, in the order in which a record has them.
+priv const CMN_RETURNED: u32 = 0x8000_0000
+priv const CMN_ERROR: u32 = 0x2000_0000
+priv const CMN_NAME: u32 = 0x1
+priv const CMN_DEVID: u32 = 0x2
+priv const CMN_OBJTYPE: u32 = 0x8
+priv const CMN_MODTIME: u32 = 0x400
+priv const CMN_FLAGS: u32 = 0x4_0000
+priv const CMN_FILEID: u32 = 0x0200_0000
+priv const DIR_MOUNTSTATUS: u32 = 0x4
+priv const FILE_LINKCOUNT: u32 = 0x1
+priv const FILE_ALLOCSIZE: u32 = 0x4
+priv const EXT_CLONEID: u32 = 0x100
+priv const EXT_CLONE_REFCNT: u32 = 0x1000
+
+/// `FSOPT_NOFOLLOW` and `FSOPT_ATTR_CMN_EXTENDED`, which the clone attributes need.
+priv const BULK_OPTIONS: u64 = 0x21
+
+fn Scan.list_mac(s: Scan, job: Work, dir: std.os.DirFd, mut buf: std.bytes.Bytes, mut out: Batch, mut me: ListedFolder, mut pending: Vec<Work>) needs { std.os.Libc, Folder } fails { std.os.Errno } {
+    if std.os.target_os() != 1 { me.denied = true; return }
+    let want = Want {
+        bitmapcount: 5, reserved: 0
+        common: CMN_RETURNED | CMN_ERROR | CMN_NAME | CMN_DEVID | CMN_OBJTYPE | CMN_MODTIME | CMN_FLAGS | CMN_FILEID
+        vol: 0, dir: DIR_MOUNTSTATUS, file: FILE_LINKCOUNT | FILE_ALLOCSIZE, fork: EXT_CLONEID | EXT_CLONE_REFCNT
+    }
+    while !s.stopped() {
+        let count: i32 = 0
+        {
+            let into: [u8] = buf.slice_mut(0u64, CHUNK)
+            count = Folder.read_some(dir.raw_fd(), mut want, mut into, BULK_OPTIONS)?
+        }
+        if count <= 0 { break }
+        let at: u64 = 0
+        for _ in 0..count {
+            let e = bulk_entry(buf.view_of(), at)
+            if e.unreadable { me.denied = true }
+            else { s.take_entry(job, dir, e, buf.view_range(e.name_from, e.name_to), mut out, mut me, mut pending) }
+            at = e.next
+        }
+    }
+}
+
+/// Decodes the record at `at`. It starts with its length and the sets of attributes that are in it.
+/// Only those follow, packed on 4 bytes.
+priv fn bulk_entry(raw: [u8], at: u64) -> Entry {
+    let next = at + std.bytes.load_u32_le(raw, at).to_u64()
+    let common = std.bytes.load_u32_le(raw, at + 4)
+    let dirs = std.bytes.load_u32_le(raw, at + 12)
+    let files = std.bytes.load_u32_le(raw, at + 16)
+    let forks = std.bytes.load_u32_le(raw, at + 20)
+    let e = Entry { next }
+    let p = at + 24
+    if (common & CMN_ERROR) != 0 {
+        if std.bytes.load_u32_le(raw, p) != 0 { e.unreadable = true }
+        p += 4
+    }
+    if (common & CMN_NAME) != 0 {
+        // The offset is from here, and the length counts the NUL.
+        let offset = std.bytes.load_u32_le(raw, p).to_u64()
+        let length = std.bytes.load_u32_le(raw, p + 4).to_u64()
+        if length > 1 && offset < next && p + offset + length <= next {
+            e.name_from = p + offset
+            e.name_to = p + offset + length - 1
+        }
+        p += 8
+    }
+    if (common & CMN_DEVID) != 0 { e.volume = std.bytes.load_u32_le(raw, p).to_u64(); p += 4 }
+    if (common & CMN_OBJTYPE) != 0 {
+        // `VREG` and `VDIR` of <sys/vnode.h>.
+        e.kind = match std.bytes.load_u32_le(raw, p) { 1 => .File, 2 => .Folder, _ => .Other }
+        p += 4
+    }
+    if (common & CMN_MODTIME) != 0 {
+        e.changed = unix_time(std.bytes.load_u64_le(raw, p).to_i64())
+        e.changed_nanos = std.bytes.load_u64_le(raw, p + 8).to_u32()
+        p += 16
+    }
+    if (common & CMN_FLAGS) != 0 { e.flags = std.bytes.load_u32_le(raw, p); p += 4 }
+    if (common & CMN_FILEID) != 0 { e.file_id = std.bytes.load_u64_le(raw, p); p += 8 }
+    if (dirs & DIR_MOUNTSTATUS) != 0 { e.mounted = std.bytes.load_u32_le(raw, p) != 0; p += 4 }
+    if (files & FILE_LINKCOUNT) != 0 { e.names = std.bytes.load_u32_le(raw, p); p += 4 }
+    if (files & FILE_ALLOCSIZE) != 0 {
+        e.bytes = std.num.max(std.bytes.load_u64_le(raw, p).to_i64(), 0i64).to_u64()
+        p += 8
+    }
+    if (forks & EXT_CLONEID) != 0 { e.copy_id = std.bytes.load_u64_le(raw, p); p += 8 }
+    if (forks & EXT_CLONE_REFCNT) != 0 { e.copies = std.bytes.load_u32_le(raw, p) }
+    if (common & CMN_OBJTYPE) == 0 || e.name_to == e.name_from { e.unreadable = true }
+    e
+}

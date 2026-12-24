@@ -1,0 +1,116 @@
+/// Opening a folder and copying its path, by button and by key.
+namespace shinku
+
+priv struct DeskCase {
+    focus: u32
+    picked: Option<u32>
+    target: u32
+    folder: bool
+}
+
+test "open and copy act on the picked thing, or else on the folder that is shown" {
+    let cases: Vec<DeskCase> = [
+        DeskCase { focus: 0, picked: .None, target: 0, folder: true }
+        DeskCase { focus: WORK, picked: .None, target: WORK, folder: true }
+        DeskCase { focus: 0, picked: .Some(ALPHA), target: ALPHA, folder: true }
+        DeskCase { focus: WORK, picked: .Some(BETA), target: BETA, folder: true }
+        DeskCase { focus: WORK, picked: .Some(NOTES), target: NOTES, folder: false }
+    ]
+    for i in 0..cases.len() {
+        for copy in [false, true] {
+            let a = tree_app(.Off)
+            a.map.focus = cases[i].focus
+            choose(mut a, cases[i].picked)
+            a.act(if copy { .Folder(.CopyPath) } else { .Folder(.Open) })
+            let want = a.disk.path(cases[i].target)
+            if !has_folder_actions() {
+                assert a.outbox.jobs.is_empty() && a.outbox.clipboard.is_none()
+            } else if copy {
+                assert a.outbox.jobs.is_empty()
+                assert a.outbox.clipboard is .Some(got) && got == want
+            } else if cases[i].folder {
+                assert a.outbox.jobs.len() == 1 && a.outbox.clipboard.is_none()
+                assert a.outbox.jobs[0] is .Desktop(.Open { path }) && path == want
+            } else {
+                assert a.outbox.jobs.is_empty() && a.outbox.clipboard.is_none()
+            }
+            assert a.picked() == cases[i].picked && a.map.focus == cases[i].focus
+        }
+    }
+}
+
+test "the top of a whole disk on macOS is called by the name people know" {
+    let a = tree_app(.Off)
+    a.context.whole = true
+    a.act(.Folder(.CopyPath))
+    if has_folder_actions() {
+        let want = if std.os.target_os() == 1 { "/" } else { a.disk.path(0) }
+        assert a.outbox.clipboard is .Some(got) && got == want
+    }
+}
+
+test "opening or copying takes a confirmation back" {
+    // Where the system offers neither, these messages do nothing at all.
+    if !has_folder_actions() { return }
+    for copy in [false, true] {
+        let a = tree_app(.Bin)
+        a.act(.Select(.Pick(ALPHA)))
+        a.act(.Removal(.Remove))
+        assert confirmation_pending(a)
+        a.act(if copy { .Folder(.CopyPath) } else { .Folder(.Open) })
+        assert !confirmation_pending(a)
+        a.act(.Removal(.Remove))
+        assert remove_jobs(a) == 0
+    }
+}
+
+test "a selection of folders swallows open and copy" {
+    let a = tree_app(.Bin)
+    a.act(.Select(.Toggle(ALPHA)))
+    a.act(.Folder(.Open))
+    a.act(.Folder(.CopyPath))
+    assert a.outbox.jobs.is_empty() && a.outbox.clipboard.is_none() && a.selected().len() == 1
+}
+
+/// Draws the window and presses one key.
+priv fn desk_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) {
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key, mods }, draw, test_action)
+}
+
+/// The command key with `o` opens. With `c` it copies, together with Option on macOS and Shift on Windows.
+priv fn desk_chord(copy: bool) -> (ui.KeyIn, ui.Mods) {
+    if !copy { return (.Char { ch: 'o' }, ui.Mods { cmd: true }) }
+    let mac = std.os.target_os() == 1
+    (.Char { ch: 'c' }, ui.Mods { cmd: true, opt: mac, shift: !mac })
+}
+
+test "the keys do what the buttons do" {
+    for copy in [false, true] {
+        for picked in [Option<u32>.None, .Some(ALPHA), .Some(NOTES)] {
+            let by_key = tree_app(.Off)
+            let by_button = tree_app(.Off)
+            choose(mut by_key, picked)
+            choose(mut by_button, picked)
+            let (key, mods) = desk_chord(copy)
+            desk_key(mut by_key, key, mods)
+            by_button.act(if copy { .Folder(.CopyPath) } else { .Folder(.Open) })
+            assert by_key.outbox.jobs.len() == by_button.outbox.jobs.len()
+            assert by_key.outbox.clipboard == by_button.outbox.clipboard
+            if by_key.outbox.jobs.len() == 1 {
+                let want = by_button.disk.path(picked ?? 0)
+                assert by_key.outbox.jobs[0] is .Desktop(.Open { path }) && path == want
+            }
+        }
+    }
+}
+
+test "Escape reaches the window and takes a confirmation back" {
+    let a = tree_app(.Bin)
+    a.act(.Select(.Pick(ALPHA)))
+    a.act(.Removal(.Remove))
+    desk_key(mut a, .Escape, ui.Mods {})
+    assert !confirmation_pending(a) && a.picked().is_none() && a.outbox.jobs.is_empty()
+}

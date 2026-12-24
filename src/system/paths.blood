@@ -1,0 +1,27 @@
+/// Turns between the paths that are read and those that people know.
+namespace shinku
+
+/// macOS keeps the files of the user on a volume of their own, which `/` shows through firmlinks.
+/// Reading that volume finds each of them once.
+priv const MAC_DATA: str = "/System/Volumes/Data"
+
+/// The folder to read for `root`.
+fn real_root(root: str) -> str { if std.os.target_os() == 1 && root == "/" { MAC_DATA.clone() } else { root.clone() } }
+
+/// The path as the user knows it, for showing and for other programs.
+fn usual_path(path: str) -> str needs { std.sys.Fs } {
+    if std.os.target_os() == 2 { return std.text.replace(path, "/", "\\") }
+    if std.os.target_os() == 1 && path.starts_with("$MAC_DATA/") {
+        let short = path[MAC_DATA.len()..path.len()].clone()
+        // Not every folder of the data volume shows below `/`.
+        if std.sys.Fs.exists(short) ?? false { return move short }
+    }
+    path.clone()
+}
+
+/// The root as the window names it, with `~` for the home folder.
+pub fn short_place(root: str, home: str) -> str {
+    if root == home { return "~" }
+    if root.starts_with("$home/") { return "~${root[home.len()..root.len()]}" }
+    root.clone()
+}

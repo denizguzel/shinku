@@ -1,0 +1,79 @@
+/// The lists that take over the panel: the folders selected to go together, and the unreadable ones.
+namespace shinku
+
+/// The selected folders with their full paths, to check before they all go.
+priv fn selection_review(a: App, mut v: ui.View<Msg>, w: f32) {
+    let count = a.selected().len()
+    let label = if count == 1 { "1 folder" } else { "$count folders" }
+    say(mut v, "title", "Review cleanup", 21.0, ui.FACE_SEMIBOLD, 1.0)
+    gap(mut v, "titleGap", 6.0)
+    // Folders that are already gone still count while the rest go.
+    say(mut v, "sum", "$label  ·  ${size_text(a.selected_bytes() + a.removed_so_far())}", 14.0, ui.FACE_MEDIUM, 0.84)
+    gap(mut v, "sumGap", 14.0)
+    v.scroll("selectedPaths", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        for node in a.selected() { selected_path(a, mut v, w, node) }
+    }
+    gap(mut v, "listGap", 12.0)
+    selection_footer(a, mut v, w, label)
+}
+
+priv fn selected_path(a: App, mut v: ui.View<Msg>, w: f32, node: u32) {
+    v.col("selected$node", ui.Box { w: .Fixed(w), gap: 4.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed(w) }) { mut v =>
+            let name = fit(mut v, a.disk.name(node), w - 90.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), .Middle)
+            say(mut v, "name", name, 13.0, ui.FACE_SEMIBOLD, 1.0)
+            v.space()
+            say(mut v, "size", size_text(a.disk.bytes(node)), 13.0, ui.FACE_MEDIUM, 0.82)
+        }
+        let style = font(mut v, 12.0, ui.FACE_REGULAR, 0.70)
+        v.text_box("path", path_text(a, node), .Fixed(w), .Hug, style)
+    }
+}
+
+/// The warning and the two ways on, or how far the removal is.
+priv fn selection_footer(a: App, mut v: ui.View<Msg>, w: f32, label: str) {
+    let forever = a.removal.mode == .Forever
+    if a.removals_left() > 0 {
+        let doing = if forever { "Deleting" } else { "Moving to the ${bin_name()}" }
+        say(mut v, "progress", "$doing · ${a.removals_left()} left", 13.0, ui.FACE_MEDIUM, 0.9)
+        return
+    }
+    say(mut v, "check", "Read the paths once more first.", 12.0, ui.FACE_MEDIUM, 0.8)
+    say(mut v, "warning", a.warning(), 12.0, if forever { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if forever { 1.0 } else { 0.8 })
+    gap(mut v, "buttonGap", 8.0)
+    v.row("choice", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+        small_button(mut v, "back", "Back", 70.0, 34.0, false, .Back)
+        let asked = a.confirming(.Selection(a.selected()))
+        let go = if !forever { "Move $label to ${bin_name()}" } else if asked { "Confirm: delete $label" } else { "Delete $label for good" }
+        let style = danger(mut v, asked, 1.0)
+        v.button_box("confirm", go, .Fixed(w - 78.0), .Fixed(34.0), style, .Removal(.RemoveSelected))
+    }
+}
+
+/// More rows than this only slow the frame down; `--json` has all of them.
+priv const LISTED: u64 = 500
+
+priv fn unreadable_list(a: App, mut v: ui.View<Msg>, w: f32) {
+    let count = a.disk.unreadable.len()
+    v.row("head", ui.Box { w: .Fixed(w), align: .Center }) { mut v =>
+        v.text("title", "Unreadable folders", font(mut v, 17.0, ui.FACE_SEMIBOLD, 1.0))
+        v.space()
+        v.button_box("close", "Close", .Fixed(52.0), .Fixed(26.0), control(mut v, false), .Scan(.Unreadable))
+    }
+    v.spacer("gap", .Fill, .Fixed(6.0))
+    let what = if std.os.target_os() == 2 { "show it in File Explorer" } else if std.os.linux() { "open its parent" } else { "show it in Finder" }
+    v.text("help", "Select a folder to $what.", font(mut v, 12.0, ui.FACE_MEDIUM, 0.8))
+    v.spacer("listGap", .Fill, .Fixed(10.0))
+    v.scroll("unreadableFolders", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        let row = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0)) })
+        for i in 0..std.num.min(count, LISTED) {
+            let node = a.disk.unreadable[i]
+            v.row_ix(node.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(29.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: row }) { mut v =>
+                v.on_click(.Scan(.ShowUnreadable(node)))
+                let path = fit(mut v, path_text(a, node), w - 20.0, ui.Font.sized(12.0, ui.FACE_REGULAR), .Front)
+                v.text("path", path, font(mut v, 12.0, ui.FACE_REGULAR, 0.86))
+            }
+        }
+        if count > LISTED { v.text("more", "and ${count_text(count - LISTED)} more", font(mut v, 12.0, ui.FACE_REGULAR, 0.64)) }
+    }
+}

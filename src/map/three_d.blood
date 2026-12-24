@@ -1,0 +1,197 @@
+/// The model of the 3D view: up to three folder levels, each a flat map on a tilted plane of its
+/// own, one above the other, and the file whose path runs through them.
+namespace shinku
+
+priv const LAYERS: u64 = 3
+
+/// Files offered for tracing.
+priv const TRACED: u64 = 5
+
+priv const HUGE_FILE: u64 = 1_000_000_000
+
+/// Seconds to unfold or fold.
+priv const UNFOLD: f32 = 0.8
+
+pub struct Layer {
+    /// The folder shown, and its cells in the coordinates of the flat map.
+    root: u32
+    tiles: Vec<Cell>
+    /// The `outer` node of the cell that continues to the next layer, or `NONE`, and that cell's place.
+    branch: u32
+    anchor: ui.Rect
+}
+
+/// What the view shows, or is on its way to.
+@derive(Copy, Eq) pub enum Stance {
+    Flat
+    Unfolded
+    /// Folds up, to unfold again.
+    Replaying
+}
+
+/// What the pointer does since it was pressed on the view: where, and the tilt then. It turns the
+/// view once it has moved far enough, and is a click until then.
+@derive(Copy) pub enum Drag {
+    None
+    Pressed { x: f32, turn: f32 }
+    Turning { x: f32, turn: f32 }
+}
+
+/// Which file the route through the layers leads to.
+@derive(Copy, Eq) pub enum Trace {
+    /// The largest one, as soon as there is one.
+    Unset
+    File(u32)
+    /// The user chose a folder by breadcrumb, so no file is traced.
+    Overview
+}
+
+pub struct ThreeD {
+    /// The shaders are there.
+    enabled: bool = false
+    stance: Stance = .Flat
+    /// From flat (0) to unfolded (1).
+    spread: f32 = 0.0
+    /// The tilt, chosen by dragging.
+    turn: f32 = 0.37
+    drag: Drag = .None
+    paused: bool = false
+    /// Seconds of animation.
+    clock: f32 = 0.0
+    /// Show the cells inside folders.
+    detail: bool = true
+    /// Only files of 1 GB or more.
+    large: bool = false
+    trace: Trace = .Unset
+    files: Vec<u32> = []
+    layers: Vec<Layer> = []
+}
+
+/// Unfolded, or unfolding.
+fn ThreeD.is_open(t: ThreeD) -> bool { t.stance == .Unfolded }
+
+/// Nothing of the view is on the screen.
+fn ThreeD.is_folded(t: ThreeD) -> bool { !t.is_open() && t.spread == 0.0 }
+
+/// The traced file, or `NONE`.
+fn ThreeD.traced(t: ThreeD) -> u32 {
+    match t.trace {
+        .File(node) => node
+        _ => NONE
+    }
+}
+
+/// How far the view is unfolded, eased at both ends.
+fn ThreeD.ease(t: ThreeD) -> f32 {
+    let x = std.num.clamp(t.spread, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Lays out the layers again, from the folder on the map downwards.
+fn App.restack(mut a: App) {
+    a.three_d.layers.clear()
+    if a.three_d.is_folded() { return }
+    let at = a.map.focus
+    let traced = a.three_d.traced()
+    while a.three_d.layers.len() < LAYERS {
+        let tiles: Vec<Cell> = []
+        fill(a.disk, at, a.map_rect(), 0, NONE, a.map.matches_only, true, mut tiles)
+        if tiles.is_empty() { return }
+        if a.three_d.trace == .Overview {
+            a.three_d.layers.push(Layer { root: at, tiles: move tiles, branch: NONE, anchor: ui.Rect.zero() })
+            return
+        }
+        let chosen: Option<Cell> = .None
+        for c in tiles {
+            if c.depth != 0 || c.node == REST { continue }
+            // Cells are largest first, so the first one stands in when none holds the file.
+            if chosen.is_none() { chosen = .Some(c) }
+            if traced != NONE && a.disk.under(traced, c.outer) { chosen = .Some(c); break }
+        }
+        let .Some(c) = chosen else { return }
+        let more = (traced == NONE || a.disk.under(traced, c.outer))
+            && c.node != at && a.disk.is_dir(c.node)
+            && !(a.map.matches_only && a.disk.item_at(c.node).is_some())
+        a.three_d.layers.push(Layer { root: at, tiles: move tiles, branch: c.outer, anchor: c.place.rect })
+        if !more { return }
+        at = c.node
+    }
+}
+
+/// Brings the files to trace and the layers up to date.
+fn App.refresh_layers(mut a: App) {
+    if a.three_d.is_folded() { return }
+    if !a.reading() {
+        a.three_d.files = a.largest_files()
+        if a.three_d.trace != .Overview && !a.three_d.files.contains(a.three_d.traced()) {
+            a.three_d.trace = if a.three_d.files.is_empty() { .Unset } else { .File(a.three_d.files[0]) }
+        }
+    }
+    a.restack()
+}
+
+/// The largest files in the folder on the map, or in the matching items there, largest first.
+priv fn App.largest_files(a: App) -> Vec<u32> {
+    let least = if a.three_d.large { HUGE_FILE } else { BIG_FILE }
+    let files: Vec<u32> = []
+    if !a.map.matches_only || a.disk.item_at(a.map.focus) is .Some(_) {
+        a.disk.collect_files(a.map.focus, least, mut files)
+        return files
+    }
+    for it in a.disk.items {
+        if it.matched && !it.removed && a.disk.under(it.node, a.map.focus) { a.disk.collect_files(it.node, least, mut files) }
+    }
+    files
+}
+
+/// Adds the files below `from` to the largest ones in `best`.
+priv fn Disk.collect_files(d: Disk, from: u32, least: u64, mut best: Vec<u32>) {
+    let waiting: Vec<u32> = [from]
+    while !waiting.is_empty() {
+        let node = try { waiting.pop()? } catch { NotFound {} => break }
+        let bytes = d.bytes(node)
+        // Nothing inside a folder is larger than the folder.
+        if bytes < least || best.len() == TRACED && bytes <= d.bytes(best[TRACED - 1]) { continue }
+        if d.is_dir(node) {
+            let c = d.nodes[node.to_u64()].first_child
+            while c != NONE {
+                waiting.push(c)
+                c = d.nodes[c.to_u64()].next_sibling
+            }
+            continue
+        }
+        if best.contains(node) { continue }
+        if best.len() < TRACED { best.push(node) } else { best[TRACED - 1] = node }
+        let i = best.len() - 1
+        while i > 0 && d.bytes(best[i - 1]) < bytes {
+            best[i] = best[i - 1]
+            best[i - 1] = node
+            i -= 1
+        }
+    }
+}
+
+/// Moves the unfolding and the animation on. False when nothing moved.
+fn App.advance_layers(mut a: App, dt: f32) -> bool {
+    if a.three_d.stance == .Flat && a.three_d.spread == 0.0 { return false }
+    if !a.three_d.paused { a.three_d.clock += dt }
+    let open = a.three_d.is_open()
+    let end: f32 = if open { 1.0 } else { 0.0 }
+    let moving = a.three_d.spread != end
+    if moving {
+        let step = dt / UNFOLD
+        a.three_d.spread = if open { std.num.min(1.0, a.three_d.spread + step) } else { std.num.max(0.0, a.three_d.spread - step) }
+    }
+    if a.three_d.is_folded() {
+        if a.three_d.stance == .Replaying {
+            a.three_d.stance = .Unfolded
+            a.three_d.clock = 0.0
+            a.restack()
+        } else {
+            a.three_d.layers.clear()
+            a.three_d.files.clear()
+        }
+        return true
+    }
+    moving || open && !a.three_d.paused
+}

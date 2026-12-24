@@ -1,0 +1,169 @@
+namespace shinku
+
+/// What Shinku says about the folder at `path`, read from `root`: its kind and app, or "" for nothing.
+priv fn verdict(root: str, path: str, beside: u32 = 0) -> str {
+    let names = path.split("/")
+    let plants: Vec<Plant> = [Plant { path: "", markers: if names.len() == 1 { beside } else { 0 } }]
+    let way = ""
+    for i in 0..names.len() {
+        way = if i == 0 { names[i].clone() } else { "$way/${names[i]}" }
+        plants.push(Plant { path: way.clone(), markers: if i + 2 == names.len() { beside } else { 0 } })
+    }
+    let tree = planted(root, 0, plants)
+    if tree.items.is_empty() { return "" }
+    let first = tree.items[0]
+    // Everything has to be about the last folder, not about one above it.
+    if first.node != names.len().to_u32() { return "above: ${tree.path(first.node)}" }
+    let app = if first.kind.by_app() { tree.app_of(first) } else { "" }
+    if app == "" { first.kind.label() } else { "${first.kind.label()}: $app" }
+}
+
+test "every line of the table says something that Shinku understands" {
+    for line in KNOWN.lines() {
+        if line.trim() == "" || line.starts_with("#") { continue }
+        let cells = line.split("|")
+        assert cells.len() >= 2 && cells.len() <= 4
+        let path = cells[0].trim().clone()
+        assert path == std.text.ascii_lower_str(path) && !path.ends_with("/") && !path.contains("//")
+        let words = cells[1].trim().split(" beside ")
+        assert words[0] == "keep" || kind_named(words[0]).is_some()
+        if words.len() > 1 { for w in words[1].split(" ") { assert marker(w) != 0 } }
+        // One name alone fits anywhere, so it needs a file beside it or has to be unmistakable.
+        assert words.len() > 1 || path.contains("/") || path.len() >= 8
+    }
+    let rules = read_rules(KNOWN)
+    let seen: std.Set<str> = std.Set.new()
+    for r in rules.all {
+        let path = "${r.whole}"
+        for part in r.path { path.push("/"); path.push(part) }
+        assert seen.insert(path)
+    }
+}
+
+test "a star stands for any text in one name" {
+    for (want, name, yes) in [
+        ("*-updater", "Vortex-Updater", true), ("*-updater", "updater", false), ("webcache*", "webcache_4430", true)
+        ("webcache*", "webcache", true), ("a*b*c", "axxbyyc", true), ("a*b*c", "axxbyy", false), ("*", "x", true), ("cache", "Cache2", false)
+    ] {
+        assert fits(want, std.bytes.of_str(name).view_of()) == yes
+    }
+}
+
+test "popular apps are known by where their folders are" {
+    for (path, want) in [
+        ("Users/x/AppData/Local/Google/Chrome/User Data/OptGuideOnDeviceModel", "Browsers: Chrome")
+        ("Users/x/AppData/Local/Google/Chrome/User Data/Default/Code Cache", "Browsers: Chrome")
+        ("Users/x/AppData/Local/Microsoft/Edge/User Data/Default/Cache/Cache_Data", "Browsers: Edge")
+        ("Users/x/AppData/Local/Mozilla/Firefox/Profiles/ab.default/cache2", "Browsers: Firefox")
+        ("Users/x/AppData/Local/D3DSCache", "Shader caches: DirectX")
+        ("Users/x/AppData/LocalLow/NVIDIA/DXCache", "Shader caches: NVIDIA")
+        ("Users/x/AppData/Local/Steam/htmlcache", "Game launchers: Steam")
+        ("Program Files (x86)/Steam/steamapps/shadercache", "Shader caches: Steam")
+        ("Users/x/AppData/Local/EpicGamesLauncher/Saved/webcache_4430", "Game launchers: Epic Games")
+        ("Users/x/AppData/Local/UnrealEngine/Common/Zen/Data", "Game engines")
+        ("Users/x/AppData/Roaming/Code/CachedExtensionVSIXs", "Editors and IDEs: VS Code")
+        ("home/x/.cache/JetBrains/IntelliJIdea2026.1/caches", "Editors and IDEs: JetBrains")
+        ("Users/x/.nuget/packages", "Package downloads: NuGet")
+        ("home/x/.cache/uv", "Package downloads: uv")
+        ("Users/x/Library/Caches/Homebrew", "Package downloads: Homebrew")
+        ("home/x/go/pkg/mod", "Go caches")
+        ("Users/x/AppData/Local/go-build", "Go caches")
+        ("home/x/.cache/huggingface/hub", "AI models: Hugging Face")
+        ("Users/x/AppData/Local/Packages/SpotifyAB.SpotifyMusic_zpdnekdrzrea0/LocalCache/Spotify/Data", "Offline media: Spotify")
+        ("Users/x/AppData/Local/vortex-updater", "Installers and updates: Vortex")
+        ("Users/x/AppData/Local/CrashDumps", "Logs and crash reports: Crash dumps")
+        ("Users/x/AppData/Local/Temp/old", "Temporary files")
+        ("home/x/.var/app/org.mozilla.firefox/cache", "Browsers: Firefox")
+        ("home/x/.cache/something", "Unknown caches: Something")
+        ("Users/x/Library/Caches/com.readdle.Spark", "App caches: Spark")
+        ("Windows/SoftwareDistribution/Download", "Installers and updates: Windows")
+        ("$$Recycle.Bin", "Trash")
+        ("Users/x/.Trash", "Trash")
+    ] {
+        assert verdict("/", path) == want
+    }
+}
+
+test "what an app cannot make again is left alone" {
+    for path in [
+        "Users/x/AppData/Local/Google/Chrome/User Data/Default/IndexedDB", "Users/x/AppData/Local/Google/Chrome/User Data/Default/Local Storage"
+        "Users/x/AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache", "Users/x/AppData/Local/Packages"
+        "home/x/.cache/JetBrains", "home/x/.cache/JetBrains/IntelliJIdea2026.1/LocalHistory", "Users/x/Library/Caches/Google/AndroidStudio2026.1/LocalHistory"
+        "home/x/.cache/huggingface", "home/x/.cache/huggingface/token", "home/x/.pub-cache", "home/x/.cache/coursier/jvm", "home/x/.cache/pypoetry/virtualenvs"
+        "Program Files (x86)/Steam/userdata", "Program Files (x86)/Steam/steamapps/common", "Program Files (x86)/Steam/steamapps/workshop"
+        "Users/x/Pictures/Lightroom/Catalog Smart Previews.lrdata", "Users/x/AppData/Roaming/Code/User/workspaceStorage"
+        "Users/x/Documents/Temp/letters", "backup/tmp/letters", "work/NVIDIA", "Windows/Installer", "Windows/WinSxS", "ProgramData/Package Cache"
+        "Users/x/work/bin", "Users/x/work/library", "Users/x/work/vendor"
+    ] {
+        assert verdict("/", path) == ""
+    }
+}
+
+test "a rule reaches above the folder that was read" {
+    assert verdict("C:/Users/x/AppData/Local", "D3DSCache") == "Shader caches: DirectX"
+    assert verdict("C:/Users/x/AppData/Local/Temp", "old") == "Temporary files"
+    assert verdict("C:/", "Windows.old") == "Installers and updates: Windows"
+    assert verdict("C:/backup", "Windows.old") == ""
+    assert verdict("//wsl.localhost/Ubuntu/var/log", "journal") == "Logs and crash reports: System journal"
+}
+
+test "build output needs its project beside it" {
+    for (name, mark, want) in [
+        ("obj", DOTNET, ".NET builds"), ("Library", UNITY, "Game engines: Unity"), ("Intermediate", UPROJECT, "Game engines: Unreal Engine")
+        ("vendor", COMPOSER, "Other builds"), ("deps", MIX, "Other builds"), (".build", SWIFT, "Other builds"), (".godot", GODOT, "Game engines: Godot")
+    ] {
+        assert verdict("/work", "app/$name", mark) == want.split(":")[0]
+        assert verdict("/work", "app/$name") == ""
+        // The same names in an installed program stay.
+        assert verdict("/work", ".tool/$name", mark) == ""
+    }
+    for (name, mark) in [("App.csproj", DOTNET), ("Game.uproject", UPROJECT), ("ProjectSettings", UNITY), ("project.godot", GODOT), ("App.sln", SOLUTION), ("lib.cabal", HASKELL)] {
+        assert mark_of(std.bytes.of_str(name).view_of(), true) == mark
+    }
+}
+
+test "temporary folders count once nobody changed them for a week" {
+    let day: u32 = 86400
+    let tree = planted("/tmp", 50 * day, [
+        Plant { path: "" }
+        Plant { path: "forgotten", loose: 64, changed: 30 * day }
+        Plant { path: "running", loose: 16, changed: 48 * day }
+    ])
+    // Nothing is promised before the ages are known.
+    assert tree.reclaimable(0) == 0
+    tree.finish()
+    assert tree.items.len() == 1 && tree.reclaimable(0) == 64 && tree.kind_totals[Kind.Temp.ix()].count == 1
+}
+
+test "an installed tool of uv is not a cache" {
+    assert guessed("blender-mcp", "tools", "uv", CACHE_TAG | VENV).is_none()
+    assert guessed("anything", "tools", "uv", CACHE_TAG) == Option.Some(Kind.Caches)
+}
+
+test "the checkouts of a package manager go with its cache, and those of a person stay" {
+    for (folder, offered) in [("uv", 1u64), ("mine", 0)] {
+        let tree = planted("/home/x/.cache", 0, [
+            Plant { path: "" }
+            Plant { path: folder.clone() }
+            Plant { path: "$folder/clone", markers: GIT, loose: 33 }
+        ])
+        tree.finish()
+        assert tree.items.len() == offered
+    }
+}
+
+test "folders that arrive in the wrong order all find their place" {
+    let tree = Disk.new("/work", 0)
+    let depth: u32 = 25000
+    // Deepest first, as when a whole WSL disk is read before its disk file is listed.
+    for step in 0..depth {
+        let id = depth - 1 - step
+        let part = Batch.new()
+        part.add_child(id + 1, std.bytes.of_str("n").view_of(), true, 0, 0)
+        part.folders.push(ListedFolder { id, small_bytes: 2, files: 1, changed: 0, markers: 0, children: Span { end: 1 } })
+        tree.merge(move part)
+        if id > 0 { assert tree.files == 0 }
+    }
+    assert tree.files == depth.to_u64() && tree.bytes(0) == 2 * depth.to_u64()
+    assert tree.unplaced.batches.is_empty() && tree.unplaced.folders.len() == 0
+}

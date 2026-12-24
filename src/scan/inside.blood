@@ -1,0 +1,28 @@
+/// The Linux program that Shinku for Windows runs in a WSL distribution: it scans the whole file system
+/// and writes the batches to its output. With `--remove` it deletes one folder instead. tools/build/scanner.sh builds it.
+namespace shinku.inside
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, shinku.Folder, shinku.Remover, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let problem = shinku.answer_request(args, std.sys.Env.var("HOME") ?? "")
+            let answer = if problem == "" { shinku.DONE_IN_WSL } else { problem }
+            try { std.sys.Stdio.write_out(std.bytes.of_str(answer).view_of())? } catch { std.sys.IoError { .. } => return 1 }
+            return if problem == "" { 0 } else { 1 }
+        }
+        let scan = shinku.Scan.new()
+        defer (move scan).close()
+        let ok = true
+        scope {
+            let reader = fork { scan.run("/") }
+            while scan.next() is .Some(b) { if ok && !send(b) { ok = false; scan.cancel() } }
+            reader.join_ok()
+        }
+        if ok && send(shinku.Batch.new()) { 0 } else { 1 }
+    }
+}
+
+fn send(b: shinku.Batch) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(b.encode().view_of())?; true } catch { std.sys.IoError { .. } => false }
+}

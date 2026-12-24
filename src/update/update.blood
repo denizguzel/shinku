@@ -1,0 +1,54 @@
+/// Keeps Shinku current from its GitHub releases: asks whether a newer one is out and, when the
+/// user wants it, downloads the package for this system, checks it against the release's SHA256SUMS
+/// and puts it in place of the running program. A running file can be renamed on every system, so
+/// the old version stays next to the new one until the next start removes it.
+namespace shinku
+
+priv const TWELVE_HOURS: u64 = 43_200_000_000_000
+
+/// Where an update is. `Page` sends the user to the release, where Shinku cannot replace itself.
+/// `Restarting` asks the window to close and start the new version.
+@derive(Copy, Eq) pub enum Stage { Offer, Loading, Ready, Restarting, Page }
+
+/// Looks for a newer release at the start and every twelve hours, and installs one over `target` when
+/// `wishes` brings its version. Ends when that channel closes.
+fn keep_current(target: Option<str>, wishes: std.sync.Channel<str>, results: std.sync.Channel<Done>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if target is .Some(program) {
+        // The old version can still be on its way out. Windows keeps its file until then.
+        let old = "$program.update-old"
+        for _ in 0..50u64 {
+            remove_any(old)
+            if !(std.sys.Fs.exists(old) ?? false) || wishes.is_closed() { break }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+    let look = true
+    loop {
+        if look && latest_release() is .Some(version) { let _ = results.try_send(.Update(.Newer { version, here: target.is_some() })) }
+        match wishes.recv_timeout(TWELVE_HOURS) {
+            .Ok(version) => {
+                look = false
+                let problem = if target is .Some(program) { install_update(version, release_files(version), program, wishes) } else { "" }
+                let _ = results.try_send(.Update(.Finished { problem }))
+            }
+            .Err(why) => {
+                if why is .Closed { return }
+                look = true
+            }
+        }
+        continue()
+    }
+}
+
+/// `shinku ROOT --update VERSION [ADDRESS]` updates this copy without a window. Tests give it the
+/// address of a folder with a release's files.
+fn update_now(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len == 0 || version_numbers(args[0]) is .None { std.sys.Stdio.eprintln("usage: shinku ROOT --update VERSION [ADDRESS]"); return 2 }
+    let .Some(target) = own_target() else { std.sys.Stdio.eprintln("shinku: get this version from ${release_page(args[0])}"); return 1 }
+    let wishes: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer (move wishes).release()
+    let problem = install_update(args[0], if args.len > 1 { args[1].clone() } else { release_files(args[0]) }, target, wishes)
+    if problem != "" { std.sys.Stdio.eprintln("shinku: $problem"); return 1 }
+    let _ = print("$target is now version ${args[0]}\n") // the program can run without an output
+    0
+}

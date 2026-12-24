@@ -1,0 +1,57 @@
+/// Knows a folder by the markers in it and next to it, and guesses when no table rule knows it.
+namespace shinku
+
+/// Cargo writes both at the top of every target directory, whatever its name.
+fn cargo_output(own: u32) -> bool { (own & CACHE_TAG) != 0 && (own & RUSTC_INFO) != 0 }
+
+fn cargo_work(own: u32) -> bool { (own & CARGO) != 0 || cargo_output(own) }
+
+priv fn placed_as_cache(parent: str, grand: str) -> bool { parent == ".cache" || (parent == "Caches" && grand == "Library") }
+
+/// Whether nothing but its position says that a folder is a cache.
+fn guessed_cache(it: Item, parent: str, grand: str, own: u32) -> bool {
+    it.rule == NO_RULE && placed_as_cache(parent, grand) && (own & CACHE_TAG) == 0
+}
+
+/// A folder that a tool in the project made. `beside` are the markers of the folder around it, and
+/// `project` says whether projects can live there.
+pub fn built(name: str, own: u32, beside: u32, project: bool) -> Option<Kind> {
+    if cargo_output(own) { return .Some(.Rust) }
+    if !project { return .None }
+    if name == "node_modules" && (beside & PACKAGE) != 0 { return .Some(.Node) }
+    if name == "target" && ((beside & CARGO) != 0 || (own & CACHE_TAG) != 0) { return .Some(.Rust) }
+    if (beside & WIN_CARGO_TARGET) != 0 && ascii_name(std.bytes.of_str(name).view_of(), "target") { return .Some(.Rust) }
+    if (name == "build" && (beside & PUBSPEC) != 0) || name == ".dart_tool" { return .Some(.Flutter) }
+    let gradle = (beside & GRADLE) != 0
+    if name == "build" && gradle { return .Some(.Java) }
+    if name == "target" && (beside & MAVEN) != 0 { return .Some(.Java) }
+    if name == ".gradle" && (gradle || (beside & GIT) != 0) { return .Some(.Java) }
+    if name == "Pods" && (beside & PODFILE) != 0 { return .Some(.Xcode) }
+    // With sources or a manifest inside, CMake ran in the source folder itself.
+    if (own & CMAKE_CACHE) != 0 && (own & (GIT | PACKAGE | CARGO | CARGO_NON_FILE)) == 0 { return .Some(.Cpp) }
+    match name {
+        ".next" | ".nuxt" | ".turbo" | ".svelte-kit" | ".parcel-cache" | ".angular" => return .Some(.Web)
+        _ => {}
+    }
+    if (own & VENV) != 0 { return .Some(.Python) }
+    match name {
+        "__pycache__" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache" | ".tox" => .Some(.Python)
+        ".terraform" => .Some(.Terraform)
+        _ => .None
+    }
+}
+
+/// The last resort: the place of the folder, its cache tag or a well-known name.
+pub fn guessed(name: str, parent: str, grand: str, own: u32) -> Option<Kind> {
+    // A manifest means that somebody keeps sources there.
+    if placed_as_cache(parent, grand) && (own & CARGO) == 0 {
+        // Tools also install things in `.cache`.
+        return .Some(if parent == ".cache" && (own & CACHE_TAG) == 0 { .Unknown } else { .Caches })
+    }
+    // uv also tags the environments of installed tools, which are not caches.
+    if (own & CACHE_TAG) != 0 && (own & VENV) == 0 { return .Some(.Caches) }
+    match name {
+        "Code Cache" | "GPUCache" | "Cache_Data" | "CachedData" | "CacheStorage" => .Some(.Caches)
+        _ => .None
+    }
+}

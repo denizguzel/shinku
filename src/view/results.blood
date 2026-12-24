@@ -1,0 +1,94 @@
+/// The list of folders to review, a page at a time.
+namespace shinku
+
+priv const ENTRY_H: f32 = 35.0
+
+priv fn item_list(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("list", ui.Box { w: .Fixed(w), gap: 1.0 }) { mut v =>
+        if a.panel.note != "" {
+            say(mut v, "note", a.panel.note, 12.0, ui.FACE_MEDIUM, 0.8)
+            gap(mut v, "noteGap", 10.0)
+            if a.list.results.is_empty() { return }
+        } else if !a.list.filters.worktrees { selection_row(a, mut v, w) }
+        let start = a.list.page * a.page_size()
+        let end = std.num.min(start + a.page_size(), a.list.results.len())
+        pager(a, mut v, w, start, end)
+        for i in start..end { item_row(a, mut v, w, a.list.results[i].to_u64()) }
+    }
+}
+
+/// What is selected to go together, or how to start.
+priv fn selection_row(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.row("selection", ui.Box { w: .Fixed(w), h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+        let count = a.selected().len()
+        if count == 0 {
+            let help = if a.removal.mode != .Off { "Check folders to remove several at once" }
+                else if std.os.target_os() == 2 { "Pick a folder to see it in File Explorer" }
+                else { "Pick a folder to look at" }
+            say(mut v, "help", help, 12.0, ui.FACE_MEDIUM, 0.8)
+            return
+        }
+        say(mut v, "count", "$count selected · ${size_text(a.selected_bytes())}", 12.0, ui.FACE_SEMIBOLD, 1.0)
+        v.space()
+        small_button(mut v, "clear", "Clear", 48.0, 26.0, false, .Select(.Clear))
+        small_button(mut v, "review", "Review", 70.0, 26.0, true, .Select(.Review))
+    }
+}
+
+/// The order of the list and the arrows between its pages.
+priv fn pager(a: App, mut v: ui.View<Msg>, w: f32, start: u64, end: u64) {
+    let total = a.list.results.len()
+    v.row("pager", ui.Box { w: .Fixed(w), h: .Fixed(32.0), gap: 5.0, align: .Center }) { mut v =>
+        small_button(mut v, "sort", if a.list.order == .Oldest { "Oldest first ↓" } else { "Largest first ↓" }, 102.0, 25.0, false, .List(.Sort))
+        v.space()
+        say(mut v, "range", "${start + 1}–$end of ${count_text(total)}", 11.5, ui.FACE_MEDIUM, 0.65)
+        if total > a.page_size() {
+            if start > 0 { small_button(mut v, "previous", "‹", 26.0, 25.0, false, .List(.Page(false))) }
+            if end < total { small_button(mut v, "next", "›", 26.0, 25.0, false, .List(.Page(true))) }
+        }
+    }
+}
+
+/// One folder, with a check box in front when it can be removed. The rows are 36 apart, which
+/// `App.page_size` counts on.
+priv fn item_row(a: App, mut v: ui.View<Msg>, w: f32, ix: u64) {
+    let it = a.disk.items[ix]
+    v.row_ix(ix, ui.Box { w: .Fixed(w), h: .Fixed(ENTRY_H), gap: 8.0, align: .Center }) { mut v =>
+        let can = a.can_remove(it.node)
+        if can { check_box(a, mut v, it.node) }
+        entry(a, mut v, if can { w - 28.0 } else { w }, it, can)
+    }
+}
+
+priv fn check_box(a: App, mut v: ui.View<Msg>, node: u32) {
+    let checked = a.selected().contains(node)
+    let style = v.style(ui.Style {
+        color: .Some(ink(BONE, 1.0)), border_w: 1.0, border: .Some(ink(if checked { FRESH } else { 0x726065 }, 1.0))
+        bg: .Some(ink(if checked { FRESH } else { SOLID }, 1.0)), hover_bg: .Some(ink(if checked { 0xf02a43 } else { 0x523037 }, 1.0))
+        ..pill(13.0, ui.FACE_SEMIBOLD, 5.0, 0.0, 0.0)
+    })
+    v.button_box("check", if checked { "✓" } else { "" }, .Fixed(20.0), .Fixed(20.0), style, .Select(.Toggle(node)))
+}
+
+priv fn entry(a: App, mut v: ui.View<Msg>, w: f32, it: Item, can: bool) {
+    let style = quiet_row(mut v)
+    v.row("entry", ui.Box { w: .Fixed(w), h: .Fixed(ENTRY_H), gap: 8.0, align: .Center, style }) { mut v =>
+        // Once something is selected, a click adds to the selection.
+        v.on_click(if can && !a.selected().is_empty() { .Select(.Toggle(it.node)) } else { .Select(.Pick(it.node)) })
+        v.col("words", ui.Box { w: .Fixed(w - 83.0) }) { mut v =>
+            let name = fit(mut v, title(a.disk, it), w - 84.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), .Middle)
+            say(mut v, "name", name, 12.5, ui.FACE_MEDIUM, 0.96)
+            let detail = fit(mut v, entry_detail(a, it), w - 84.0, ui.Font.sized(11.0, ui.FACE_REGULAR), .Middle)
+            say(mut v, "detail", detail, 11.0, ui.FACE_REGULAR, 0.64)
+        }
+        v.space()
+        say(mut v, "size", size_text(a.disk.bytes(it.node)), 12.5, ui.FACE_MEDIUM, 0.72)
+    }
+}
+
+priv fn entry_detail(a: App, it: Item) -> str {
+    if it.kind == .Tree {
+        if a.list.reviews.get_view(it.node) is .Some(r) { return r.verdict.clone() }
+    }
+    "${it.kind.label()}  ·  ${age_text(it.age_days(a.disk.now))}"
+}

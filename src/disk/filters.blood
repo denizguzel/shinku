@@ -1,0 +1,119 @@
+/// Which items match, what each category and app holds, and the red on the map.
+namespace shinku
+
+/// The steps of the size filter.
+pub const MIN_BYTES: [u64; 5] = [0, 10_000_000, 100_000_000, 1_000_000_000, 5_000_000_000]
+
+pub struct Filters {
+    /// Index into `AGES` and into `MIN_BYTES`.
+    age: u64 = 0
+    size: u64 = 0
+    /// One bit per kind. Zero means all.
+    categories: u32 = 0
+    query: str = ""
+    /// Worktrees instead of caches and builds.
+    worktrees: bool = false
+    /// One group of app caches.
+    app: Option<str> = .None
+}
+
+fn Filters.active(f: Filters) -> bool { f.worktrees || f.age != 0 || f.size != 0 || f.categories != 0 || !f.query.is_empty() }
+
+fn Kind.bit(k: Kind) -> u32 { 1u32 << k.ix().to_u32() }
+
+fn Filters.selected(f: Filters, k: Kind) -> bool { (f.categories & k.bit()) != 0 }
+
+/// The one selected kind, when its caches can be listed per app.
+fn Filters.app_kind(f: Filters) -> Option<Kind> {
+    for k in KINDS { if f.categories == k.bit() && k.by_app() { return .Some(k) } }
+    .None
+}
+
+/// Whether `node` is `scope` or is in it.
+fn Disk.under(d: Disk, node: u32, scope: u32) -> bool {
+    let at = node
+    while at != scope && at != 0 { at = d.parent(at) }
+    at == scope
+}
+
+/// Sets the totals and what is reclaimable for the items below `scope` that pass the filters. This runs on
+/// every key press, so it only follows the items and the folders above them.
+pub fn Disk.measure(mut d: Disk, f: Filters, scope: u32) {
+    d.clear_reclaimable()
+    d.shows_worktrees = f.worktrees
+    d.kind_totals = [Tally {}; 27]
+    d.app_totals = []
+    let terms: Vec<str> = []
+    for term in std.text.lower(f.query.trim()).split(" ") { if !term.is_empty() { terms.push(term.clone()) } }
+    for i in 0..d.items.len() {
+        d.items[i].matched = false
+        let it = d.items[i]
+        if !d.eligible(it, f, scope) { continue }
+        let app = if it.kind.by_app() || !terms.is_empty() { d.app_of(it) } else { "" }
+        if !terms.is_empty() {
+            let text = std.text.lower("${d.below(it.node)} ${it.kind.label()} $app")
+            if !(for term in terms { if !text.contains(term) { break false } } else { true }) { continue }
+        }
+        if it.kind == .Tree && d.in_counted_tree(it.node) { continue }
+        let size = d.bytes(it.node)
+        let k = it.kind.ix()
+        d.kind_totals[k] = Tally { bytes: d.kind_totals[k].bytes + size, count: d.kind_totals[k].count + 1 }
+        if it.kind.by_app() && f.categories == it.kind.bit() { d.add_to_app(app, size) }
+        if f.categories != 0 && !f.selected(it.kind) { continue }
+        if f.app is .Some(wanted) { if wanted != app { continue } }
+        d.items[i].matched = true
+        d.add_reclaimable(it.node, size)
+    }
+    d.app_totals.sort_by(|a, b| b.tally.bytes.cmp(a.tally.bytes))
+}
+
+/// The filters that need no names.
+priv fn Disk.eligible(d: Disk, it: Item, f: Filters, scope: u32) -> bool {
+    if (it.kind == .Tree) != f.worktrees || it.removed { return false }
+    let size = d.bytes(it.node)
+    size > 0 && size >= MIN_BYTES[f.size] && it.age_days(d.now) >= AGES[f.age] && d.under(it.node, scope)
+}
+
+/// Takes away the reclaimable bytes on the items and above, where the last measure or the merge put it.
+priv fn Disk.clear_reclaimable(mut d: Disk) {
+    for i in 0..d.items.len() {
+        let at = d.items[i].node
+        loop {
+            d.nodes[at.to_u64()].reclaimable = 0
+            if at == 0 { break }
+            at = d.parent(at)
+            continue()
+        }
+    }
+}
+
+priv fn Disk.add_reclaimable(mut d: Disk, node: u32, size: u64) {
+    let at = node
+    loop {
+        d.nodes[at.to_u64()].reclaimable += size
+        if at == 0 { break }
+        at = d.parent(at)
+        continue()
+    }
+}
+
+/// Whether a worktree around this one already counts its bytes. It is larger, so it came first.
+priv fn Disk.in_counted_tree(d: Disk, node: u32) -> bool {
+    let at = node
+    while at != 0 {
+        at = d.parent(at)
+        let n = d.nodes[at.to_u64()]
+        if (n.markers & LINKED) != 0 && n.reclaimable == n.bytes { return true }
+    }
+    false
+}
+
+priv fn Disk.add_to_app(mut d: Disk, name: str, size: u64) {
+    for i in 0..d.app_totals.len() {
+        if d.app_totals[i].name == name {
+            d.app_totals[i].tally = Tally { bytes: d.app_totals[i].tally.bytes + size, count: d.app_totals[i].tally.count + 1 }
+            return
+        }
+    }
+    d.app_totals.push(AppTally { name: name.clone(), tally: Tally { bytes: size, count: 1 } })
+}

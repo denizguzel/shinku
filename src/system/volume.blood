@@ -1,0 +1,39 @@
+/// How large the volume of a folder is, and what is free on it.
+namespace shinku
+
+extern service Volume {
+    @target(os: "windows") fn free_space(@ptr path: [u16], mut avail: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    @target(os: "linux", os: "macos") fn statfs(path: std.ffi.CStr, @ptr mut out: [u8]) -> i32 = "statfs"
+}
+
+/// Zeros when the system does not say.
+fn space_of(root: str) -> Space needs { Volume } {
+    if std.os.target_os() == 2 {
+        let wide = win_wide(root)
+        let avail: u64 = 0
+        let total: u64 = 0
+        let free: u64 = 0
+        if Volume.free_space(wide.view_of(), mut avail, mut total, mut free) == 0 { return Space {} }
+        // `avail` is what is free for this user, with quotas.
+        return Space { total, free: avail }
+    }
+    let mac = std.os.target_os() == 1
+    if !mac && !std.os.linux() { return Space {} }
+    // Larger than `struct statfs` on both systems.
+    let out = std.bytes.Bytes.zeroed(4096u64)
+    let ok = provide { std.mem.Arena } {
+        try {
+            let path = std.ffi.CStr.from_str(root)?
+            let into: [u8] = out.slice_mut(0u64, 4096u64)
+            Volume.statfs(path, mut into) == 0
+        } catch { std.Malformed { .. } => false }
+    }
+    if !ok { return Space {} }
+    let raw: [u8] = out.view_of()
+    // The offsets of `f_bsize`, `f_blocks`, `f_bavail` and, on Linux, `f_frsize`.
+    let unit = if mac { std.bytes.load_u32_le(raw, 0u64).to_u64() } else { std.bytes.load_u64_le(raw, 72u64) }
+    if unit == 0 && !mac { unit = std.bytes.load_u64_le(raw, 8u64) }
+    let blocks = std.bytes.load_u64_le(raw, if mac { 8u64 } else { 16u64 })
+    let free = std.bytes.load_u64_le(raw, if mac { 24u64 } else { 32u64 })
+    Space { total: unit * blocks, free: unit * free }
+}

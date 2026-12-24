@@ -1,0 +1,58 @@
+/// Batches in any order, folders that could not be read and files with several names.
+namespace shinku
+
+test "folders whose parent is unknown wait for it" {
+    let tree = Disk.new("/x", 0)
+    // Folder 2, then folder 1 which holds it: neither has been announced.
+    tree.merge(one(2, NONE, 30))
+    tree.merge(one(1, 2, 400))
+    assert tree.bytes(0) == 0 && tree.files == 0 && tree.unplaced.batches.len() == 2
+    tree.merge(one(0, 1, 5000))
+    assert tree.unplaced.batches.is_empty() && tree.unplaced.folders.len() == 0 && tree.files == 3
+    assert tree.bytes(0) == 5430 && tree.bytes(1) == 430 && tree.bytes(2) == 30
+    assert tree.path(2) == "/x/f1/f2"
+}
+
+test "a folder that is skipped is not reported as unreadable, but nothing around it can go" {
+    for entry in [Entry { next: 0, kind: .Folder, mounted: true }, Entry { next: 0, kind: .Folder, flags: DATALESS }, Entry { next: 0, kind: .File, flags: DATALESS }] {
+        assert skip_entry(entry)
+        let tree = Disk.new("/x", 0)
+        tree.merge(one(0, 1, 0))
+        let outer = one(1, 2, 21)
+        outer.folders[0] = ListedFolder { markers: CACHE_TAG, ..outer.folders[0] }
+        tree.merge(move outer)
+        let inner = one(2, NONE, 0)
+        inner.folders[0] = ListedFolder { skipped: skip_entry(entry), ..inner.folders[0] }
+        tree.merge(move inner)
+        tree.finish()
+        assert tree.unreadable.is_empty() && tree.bytes(1) == 21 && tree.items.is_empty()
+        let app = App.new("/x", move tree)
+        app.removal.mode = .Bin
+        assert !app.can_remove(1)
+    }
+    assert !skip_entry(Entry { next: 0, kind: .Folder }) && !skip_entry(Entry { next: 0, kind: .File })
+}
+
+test "space that two names share is counted once, for whoever came first" {
+    let tree = Disk.new("/x", 0)
+    tree.merge(one(0, 1, 0))
+    let names = one(1, NONE, 70)
+    for _ in 0..2u64 { names.shared.push(SharedFile { key: 41, node: 1, bytes: 300 }) }
+    names.folders[0] = ListedFolder { shared: Span { end: 2 }, ..names.folders[0] }
+    tree.merge(move names)
+    assert tree.bytes(0) == 370 && tree.bytes(1) == 370
+}
+
+test "an unreadable folder marks its parents as incomplete and leaves its siblings clean" {
+    let tree = Disk.new("/x", 0)
+    let top = one(0, 1, 0)
+    top.add_child(2, std.bytes.of_str("fine").view_of(), true, 0, 0)
+    top.folders[0] = ListedFolder { children: Span { end: 2 }, ..top.folders[0] }
+    tree.merge(move top)
+    let shut = one(1, NONE, 0)
+    shut.folders[0] = ListedFolder { denied: true, ..shut.folders[0] }
+    tree.merge(move shut)
+    tree.merge(one(2, NONE, 1))
+    assert tree.nodes[0].incomplete && tree.nodes[1].incomplete && !tree.nodes[2].incomplete
+    assert tree.unreadable == [1u32]
+}

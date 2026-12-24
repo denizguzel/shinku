@@ -1,0 +1,157 @@
+/// Lists a folder on Windows. One call returns many entries with their sizes, times and ids, so no
+/// file needs a call of its own.
+namespace shinku
+
+priv const NO_MORE_FILES: u32 = 18
+priv const NOT_FOUND: u32 = 2
+
+// Classes of GetFileInformationByHandleEx.
+priv const ID_BOTH: u32 = 10
+priv const FULL: u32 = 14
+priv const FULL_RESTART: u32 = 15
+priv const CASE_SENSITIVE: u32 = 23
+
+/// What all entries of one folder need.
+priv struct Listing {
+    /// Its path with a `/` at the end, which keeps Windows from trimming a space or dot off the name.
+    folder: str
+    /// File ids are unique, so they can tell folders and hard links apart. Not so on a network share.
+    unique: bool
+    /// The name of the entry at hand.
+    name: std.bytes.Bytes
+    /// Names beside each other that only count if the folder ignores case.
+    aliases: u32 = 0
+}
+
+fn Scan.list_windows(s: Scan, job: Work, disks: [Distro], nodes: [u32], mut buf: std.bytes.Bytes, mut out: Batch, mut me: ListedFolder, mut pending: Vec<Work>) needs { std.os.Libc, Folder } {
+    if std.os.target_os() != 2 { me.denied = true; return }
+    let folder = std.text.from_utf8_lossy(job.path.view_of())
+    if !folder.ends_with("/") { folder.push("/") }
+    let wide = win_open_path(folder)
+    if win_skip(Folder.attributes(wide.view_of())) { me.denied = true; return }
+    // To list and read attributes, shared with everyone; a folder, and the link itself if it is one.
+    let handle = Folder.open_dir(wide.view_of(), 0x81, 7, 0, 3, 0x0220_0000, 0)
+    if handle == std.u64.MAX { me.denied = true; return }
+    let unique = !folder.starts_with("//")
+    let listing = Listing { folder: move folder, unique, name: std.bytes.Bytes.new() }
+
+    let class = ID_BOTH
+    let name_at = WIN_ID_NAME
+    let first = true
+    while !s.stopped() {
+        let got: i32 = 0
+        {
+            let into: [u8] = buf.slice_mut(0u64, CHUNK)
+            got = Folder.file_info(handle, class, mut into, CHUNK.to_u32())
+        }
+        if got == 0 {
+            let error = Folder.last_error()
+            if error != NO_MORE_FILES && error != NOT_FOUND {
+                // Some file systems know no ids.
+                if first && class == ID_BOTH {
+                    class = FULL_RESTART
+                    name_at = WIN_PLAIN_NAME
+                    continue()
+                }
+                me.denied = true
+            }
+            break
+        }
+        first = false
+        if class == FULL_RESTART { class = FULL }
+        let at: u64 = 0
+        while !s.stopped() {
+            let e = win_entry(buf.view_of(), at, name_at)
+            s.take_record(job, e, buf.view_of(), disks, nodes, mut listing, mut out, mut me, mut pending)
+            if e.next == 0 { break }
+            at = e.next
+        }
+    }
+
+    if listing.aliases != 0 && !me.denied && !s.stopped() {
+        let flags = win_case_flags(handle)
+        me.markers = me.markers | win_cargo_alias_marks(listing.aliases, (me.markers & CARGO) != 0, flags)
+    }
+    let _ = Folder.close_dir(handle)
+}
+
+priv fn Scan.take_record(s: Scan, job: Work, e: Entry, raw: [u8], disks: [Distro], nodes: [u32], mut listing: Listing, mut out: Batch, mut me: ListedFolder, mut pending: Vec<Work>) needs { std.os.Libc, Folder } {
+    if win_skip(e.flags) { return }
+    if !win_name(raw, e.name_from, e.name_to, mut listing.name) { me.denied = true; return }
+    let name = listing.name.view_of()
+    if name.len == 0 || same(name, ".") || same(name, "..") || same(name, "System Volume Information") { return }
+    let mark = mark_of(name, e.kind != .Folder)
+    // A cache tag counts by what is in it, as on Unix. The file is only read when there is one.
+    if mark != CACHE_TAG || e.kind != .Folder && win_signed_tag(listing.folder) { me.markers = me.markers | mark }
+    if e.kind == .Folder {
+        let identity = if listing.unique && e.file_id != 0 { FolderId { device: 1, ino: e.file_id, seconds: e.changed } } else { FolderId {} }
+        if ascii_name(name, "target") && !same(name, "target") { listing.aliases = listing.aliases | WIN_CARGO_TARGET }
+        s.add_folder(job, name, e.changed, identity, mut out, mut pending)
+        return
+    }
+    if mark != CARGO && ascii_name(name, "cargo.toml") { listing.aliases = listing.aliases | CARGO }
+    if mark == GIT {
+        try {
+            let dir = win_open_dir(listing.folder)?
+            defer std.os.DirFd.close_quiet(move dir)
+            if linked_tree(dir) { me.markers = me.markers | LINKED }
+        } catch { std.os.Errno { .. } => me.denied = true }
+    }
+    let bytes = if e.packed { win_packed(listing.folder, name) } else { e.bytes }
+    if bytes >= BIG_FILE && disks.len > 0 {
+        let text = std.text.from_utf8_lossy(name)
+        let path = std.text.ascii_lower_str("${listing.folder}$text")
+        for i in 0..disks.len {
+            if disks[i].file != path { continue }
+            // The disk of a distribution is shown as a folder, which the scan in it fills.
+            me.files += 1
+            out.add_child(nodes[i], std.bytes.of_str("WSL · $text").view_of(), true, bytes, e.changed)
+            return
+        }
+    }
+    // The listing has no count of links, so any file may be a hard link.
+    let shared: Option<u64> = if listing.unique && e.file_id != 0 { .Some(e.file_id) } else { .None }
+    s.add_file(job, name, bytes, e.changed, shared, mut out, mut me)
+}
+
+/// Whether CACHEDIR.TAG of the folder is a true one.
+priv fn win_signed_tag(folder: str) -> bool needs { std.os.Libc } {
+    try {
+        let dir = win_open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move dir)
+        cache_tag_inode(dir) is .Some(_)
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// The folder to open files in. Its path keeps the final `/`, for the reason given at `Listing`.
+priv fn win_open_dir(folder: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.open_path_bytes(std.bytes.of_str(folder).view_of(), false)?
+}
+
+/// The space of a file that CompactOS compressed.
+priv fn win_packed(folder: str, name: [u8]) -> u64 needs { Folder } {
+    if std.os.target_os() != 2 { return 0 }
+    let wide = win_open_path("$folder${std.text.from_utf8_lossy(name)}")
+    let high: u32 = 0
+    let low = Folder.packed_size(wide.view_of(), mut high)
+    // All ones is also a valid low half, so the error decides.
+    if low == 0xFFFF_FFFF && Folder.last_error() != 0 { return 0 }
+    (high.to_u64() << 32) | low.to_u64()
+}
+
+/// The `FILE_CASE_SENSITIVE_INFO` flags of an open folder, or `NONE` if Windows will not say.
+priv fn win_case_flags(handle: u64) -> u32 needs { Folder } {
+    if std.os.target_os() != 2 { return NONE }
+    let info = std.bytes.Bytes.zeroed(4u64)
+    let got: i32 = 0
+    {
+        let into: [u8] = info.slice_mut(0u64, 4u64)
+        got = Folder.file_info(handle, CASE_SENSITIVE, mut into, 4)
+    }
+    if got == 0 { NONE } else { std.bytes.load_u32_le(info.view_of(), 0u64) }
+}
+
+/// Cargo finds `Cargo.toml` and `target` in any case where the folder ignores case (no flags).
+priv fn win_cargo_alias_marks(aliases: u32, cargo_file: bool, flags: u32) -> u32 {
+    if flags == 0 && (cargo_file || (aliases & CARGO) != 0) { aliases } else { 0 }
+}

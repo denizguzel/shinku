@@ -1,0 +1,45 @@
+/// `--json`: every cleanup item, for other programs.
+namespace shinku
+
+@derive(std.Json) priv struct Total { category: str, bytes: u64, count: u64 }
+
+/// One cleanup item or linked worktree.
+@derive(std.Json) priv struct Found { path: str, category: str, app: str, bytes: u64, touched: u32, worktree: bool }
+
+@derive(std.Json) priv struct Report {
+    root: str
+    files: u64
+    bytes: u64
+    bloat_bytes: u64
+    scan_ms: u64
+    volume_total: u64
+    volume_free: u64
+    categories: Vec<Total>
+    items: Vec<Found>
+    unreadable: Vec<str>
+}
+
+/// The JSON document for a finished disk. `root` is the folder as it was asked for.
+fn json_report(mut d: Disk, root: str, space: Space, scan_ms: u64) -> str needs { std.sys.Fs } {
+    d.sort_unreadable()
+    let r = Report {
+        root: usual_path(root), files: d.files, bytes: d.bytes(0), bloat_bytes: d.reclaimable(0), scan_ms
+        volume_total: space.total, volume_free: space.free
+        categories: [], items: [], unreadable: []
+    }
+    for k in KINDS { let s = d.kind_totals[k.ix()]; if s.count > 0 { r.categories.push(Total { category: k.label(), bytes: s.bytes, count: s.count }) } }
+    for it in d.items {
+        r.items.push(Found {
+            path: usual_path(d.path(it.node)), category: it.kind.label(), app: d.app_of(it), bytes: d.bytes(it.node),
+            touched: it.changed, worktree: it.kind == .Tree
+        })
+    }
+    for node in d.unreadable { r.unreadable.push(usual_path(d.path(node))) }
+    "${std.json.encode(r)}\n"
+}
+
+/// `shinku ROOT --json` prints one JSON document. `real` is where the files of `root` are.
+fn json_scan(root: str, real: str, space: Space, now: u32) -> u8 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let t = scan_all(real, now)
+    print(json_report(mut t.disk, root, space, t.read_ms + t.finish_ms))
+}

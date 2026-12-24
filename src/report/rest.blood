@@ -1,0 +1,30 @@
+/// `--rest`: what the rules miss.
+namespace shinku
+
+/// `shinku ROOT --rest` prints the largest folders that are not red, to find what the rules miss.
+fn list_rest(root: str, now: u32) -> u8 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Stdio } {
+    let t = scan_all(root, now)
+    let d: view Disk = t.disk
+    let found: Vec<(u64, u32)> = []
+    let todo: Vec<u32> = [0]
+    let seen: u64 = 0
+    while seen < todo.len() {
+        let node = todo[seen]
+        seen += 1
+        let rest = d.bytes(node).saturating_sub(d.reclaimable(node))
+        if rest < 50_000_000 { continue }
+        // A folder is listed for what its large folders do not explain.
+        let own = rest
+        let child = d.nodes[node.to_u64()].first_child
+        while child != NONE {
+            let part = d.bytes(child).saturating_sub(d.reclaimable(child))
+            if d.is_dir(child) && part >= 50_000_000 { own = own.saturating_sub(part); todo.push(child) }
+            child = d.nodes[child.to_u64()].next_sibling
+        }
+        if own >= 50_000_000 { found.push((own, node)) }
+    }
+    found.sort_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => b.0.cmp(a.0) }
+    let out = ""
+    for i in 0..std.num.min(found.len(), 200u64) { out.push("${size_text(found[i].0)}\t${d.path(found[i].1)}\n") }
+    print(out)
+}

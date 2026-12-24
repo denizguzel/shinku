@@ -1,0 +1,51 @@
+/// The disk that the removal tests work on, and what they ask of it.
+namespace shinku
+
+priv const WORK: u32 = 1
+priv const ALPHA: u32 = 2
+priv const BETA: u32 = 3
+priv const GAMMA: u32 = 4
+priv const BINNED: u32 = 5
+priv const NOTES: u32 = 6
+
+/// root: work (alpha, beta, a plain file), gamma and a Trash folder. Only alpha, beta, gamma and
+/// the Trash folder are items.
+priv fn tree_app(mode: DeleteMode) -> App {
+    let d = Disk.new("/x", 400 * 86400)
+    let top = Batch.new()
+    top.add_child(WORK, std.bytes.of_str("work").view_of(), true, 0, 0)
+    top.add_child(GAMMA, std.bytes.of_str("gamma").view_of(), true, 100_000_000, 300 * 86400)
+    top.add_child(BINNED, std.bytes.of_str("binned").view_of(), true, 60_000_000, 0)
+    top.folders.push(ListedFolder { id: 0, changed: 0, markers: 0, children: Span { end: 3 } })
+    d.merge(move top)
+    let work = Batch.new()
+    work.add_child(ALPHA, std.bytes.of_str("alpha").view_of(), true, 300_000_000, 100 * 86400)
+    work.add_child(BETA, std.bytes.of_str("beta").view_of(), true, 200_000_000, 200 * 86400)
+    work.add_child(NOTES, std.bytes.of_str("notes.txt").view_of(), false, 50_000_000, 0)
+    work.folders.push(ListedFolder { id: WORK, small_bytes: 40_000_000, files: 1, changed: 0, markers: 0, children: Span { end: 3 } })
+    d.merge(move work)
+    for (node, kind) in [(ALPHA, Kind.Node), (BETA, Kind.Rust), (GAMMA, Kind.Python), (BINNED, Kind.Trash)] {
+        d.add_item(Item { node, kind, identity: FolderId { device: 9, ino: 100 + node.to_u64() } })
+    }
+    let a = App.new("/x", move d)
+    a.removal.mode = mode
+    a.context.volume = Space { total: 2_000_000_000, free: 500_000_000 }
+    a.resize(1280.0, 800.0)
+    a.scan_merged(false)
+    move a
+}
+
+/// How many removals were asked of the window loop.
+priv fn remove_jobs(a: App) -> u64 {
+    let n = 0u64
+    for i in 0..a.outbox.jobs.len() { if a.outbox.jobs[i] is .Remove { .. } { n += 1 } }
+    n
+}
+
+/// Long enough for a second request to count.
+priv fn let_time_pass(mut a: App) { for _ in 0..80u64 { let _ = a.advance(0.016) } }
+
+priv fn cell_of(a: App, node: u32) -> Option<Cell> {
+    for c in a.map.cells { if c.outer == node || c.node == node { return .Some(c) } }
+    .None
+}

@@ -1,0 +1,193 @@
+/// Delete mode: off at first, a warning before each step up, and what it does to the buttons.
+namespace shinku
+
+test "nothing can be removed until delete mode is on" {
+    let a = with_item(.Node)
+    a.removal.mode = .Off
+    a.act(.Removal(.Remove))
+    a.act(.Removal(.Remove))
+    a.choice = .Nothing
+    a.act(.Select(.Toggle(1)))
+    a.act(.Select(.Review))
+    a.act(.Removal(.RemoveSelected))
+    assert !confirmation_pending(a) && a.outbox.jobs.is_empty() && a.selected().is_empty() && !a.can_remove(1)
+    assert App.new("/x", Disk.new("/x", 0)).removal.mode == .Off
+}
+
+test "each step up needs the page with its warning" {
+    let a = with_item(.Node)
+    a.removal.mode = .Off
+    a.act(.Removal(.Allow(.Bin)))
+    a.act(.Removal(.Allow(.Forever)))
+    a.act(.Removal(.AskForever))
+    assert a.removal.mode == .Off && a.panel.cover == .None
+    a.act(.Removal(.ModePage))
+    a.act(.Removal(.Allow(.Forever)))
+    a.act(.Removal(.AskForever))
+    assert a.removal.mode == .Off && a.panel.cover == .DeleteMode
+    a.act(.Removal(.Allow(.Bin)))
+    assert a.removal.mode == .Bin && a.panel.cover == .None
+    a.act(.Removal(.Allow(.Forever)))
+    a.act(.Removal(.AskForever))
+    assert a.removal.mode == .Bin && a.panel.cover == .None
+    a.act(.Removal(.ModePage))
+    a.act(.Removal(.Allow(.Forever)))
+    assert a.removal.mode == .Bin
+    a.act(.Removal(.AskForever))
+    a.act(.Back)
+    assert a.removal.mode == .Bin && a.panel.cover == .None && a.picked().is_some()
+    a.act(.Removal(.ModePage))
+    a.act(.Removal(.AskForever))
+    a.act(.Removal(.Allow(.Forever)))
+    assert a.removal.mode == .Forever
+    a.act(.Removal(.ModePage))
+    a.act(.Removal(.Allow(.Bin)))
+    assert a.removal.mode == .Bin
+    a.act(.Removal(.ModePage))
+    a.act(.Removal(.Allow(.Off)))
+    assert a.removal.mode == .Off
+}
+
+test "a change of the mode takes back a first request and the selection" {
+    let a = with_item(.Node)
+    a.act(.Removal(.Remove))
+    assert confirmation_pending(a)
+    a.act(.Removal(.ModePage))
+    assert !confirmation_pending(a)
+    a.act(.Removal(.AskForever))
+    a.act(.Removal(.Allow(.Forever)))
+    a.act(.Removal(.Remove))
+    a.act(.Removal(.Remove))
+    assert confirmation_pending(a) && a.outbox.jobs.is_empty()
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    a.act(.Removal(.Remove))
+    assert a.outbox.jobs.len() == 1 && a.outbox.jobs[0] is .Remove { node: 1, forever: true, .. }
+    a.act(.Removal(.ModePage))
+    a.act(.Removal(.Allow(.Off)))
+    assert a.removal.mode == .Forever
+    let b = project_folders()
+    b.act(.Select(.Toggle(6)))
+    b.act(.Removal(.ModePage))
+    b.act(.Removal(.AskForever))
+    b.act(.Removal(.Allow(.Forever)))
+    assert b.removal.mode == .Forever && b.selected().is_empty()
+}
+
+test "deleting several folders for good takes a second request" {
+    let a = project_folders()
+    a.removal.mode = .Forever
+    a.act(.Select(.Toggle(6)))
+    a.act(.Select(.Toggle(2)))
+    a.act(.Select(.Review))
+    a.act(.Removal(.RemoveSelected))
+    assert confirmation_pending(a) && a.outbox.jobs.is_empty()
+    a.act(.Map(.Hover { x: 1.0, y: 1.0 }))
+    assert confirmation_pending(a)
+    a.act(.Back)
+    a.act(.Select(.Review))
+    a.act(.Removal(.RemoveSelected))
+    a.act(.Removal(.RemoveSelected))
+    assert confirmation_pending(a) && a.outbox.jobs.is_empty()
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    a.act(.Removal(.RemoveSelected))
+    assert !a.idle() && a.outbox.jobs.len() == 2 && a.outbox.jobs[1] is .Remove { node: 2, forever: true, .. }
+    a.take(.Removed { node: 6, problem: "" })
+    a.take(.Removed { node: 2, problem: "in use" })
+    assert a.panel.note.contains("deleted") && a.panel.note.contains("in use") && a.disk.bytes(2) == 5_000_000
+}
+
+test "a new order or page takes the confirmation back" {
+    for mode in [DeleteMode.Bin, DeleteMode.Forever] {
+        for msg in [Msg.List(.Sort), Msg.List(.Page(true)), Msg.List(.Page(false))] {
+            let a = project_folders()
+            a.removal.mode = mode
+            a.act(.Select(.Pick(3)))
+            a.act(.Removal(.Remove))
+            assert confirmation_pending(a)
+            a.act(msg)
+            for _ in 0..60u64 { let _ = a.advance(0.016) }
+            a.act(.Removal(.Remove))
+            assert a.outbox.jobs.is_empty() && confirmation_pending(a)
+        }
+    }
+}
+
+test "a confirmation never counts for another target or mode" {
+    let a = project_folders()
+    a.removal.mode = .Forever
+    choose(mut a, .Some(3))
+    a.act(.Removal(.Remove))
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    // The choice changes without any message that would take the confirmation back.
+    choose(mut a, .Some(4))
+    a.act(.Removal(.Remove))
+    assert a.outbox.jobs.is_empty()
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    a.choice = .Selection(Selection { nodes: [4u32], reviewing: true })
+    a.act(.Removal(.RemoveSelected))
+    assert a.outbox.jobs.is_empty()
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    a.choice = .Selection(Selection { nodes: [4u32, 5], reviewing: true })
+    a.act(.Removal(.RemoveSelected))
+    assert a.outbox.jobs.is_empty()
+    for _ in 0..60u64 { let _ = a.advance(0.016) }
+    a.removal.mode = .Bin
+    choose(mut a, .Some(4))
+    a.act(.Removal(.Remove))
+    a.removal.mode = .Forever
+    a.act(.Removal(.Remove))
+    assert a.outbox.jobs.is_empty()
+}
+
+test "the button and the pages turn delete mode on in the smallest window" {
+    let a = with_item(.Node)
+    a.removal.mode = .Off
+    a.resize(900.0, 640.0)
+    a.scan_merged(false)
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 450.0, y: 26.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 450.0, y: 26.0 }, draw, test_action)
+    assert a.panel.cover == .DeleteMode && a.removal.mode == .Off
+    // The page has to fit: its buttons are above the bottom of the window.
+    let on = false
+    for y in 40..64u64 {
+        if a.removal.mode != .Off { break }
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Down { x: 800.0, y: y.to_f32() * 10.0 }, draw, test_action)
+        scene.input_with(mut a, .Up { x: 800.0, y: y.to_f32() * 10.0 }, draw, test_action)
+    }
+    assert a.removal.mode == .Bin && a.panel.cover == .None
+}
+
+test "deleting for good removes the folder, and leaves what a link leads to" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("shinku")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/keep/file")?
+        put("$root/-old cache/file")?
+        assert run_tool("ln", ["-s", "$root/keep", "$root/-old cache/link"]) == ""
+        assert delete_path("$root/-old cache") == ""
+        assert !(std.sys.Fs.exists("$root/-old cache") ?? true) && (std.sys.Fs.exists("$root/keep/file") ?? false)
+        assert delete_path("/") != "" && delete_path("") != "" && delete_path("keep") != "" && delete_path("$root/�") != ""
+    }
+}
+
+test "the window takes on the look of the mode, and comes to rest" {
+    let a = with_item(.Node)
+    a.removal.mode = .Off
+    a.resize(900.0, 640.0)
+    for _ in 0..200u64 { let _ = a.advance(0.016) }
+    let quiet = backdrop(a)
+    assert a.looks.warmth == 0.0 && a.looks.heat == 0.0 && !a.advance(0.016)
+    for (mode, warm, hot) in [(DeleteMode.Bin, 1.0f32, 0.0f32), (DeleteMode.Forever, 1.0, 1.0), (DeleteMode.Off, 0.0, 0.0)] {
+        a.removal.mode = mode
+        assert a.advance(0.016)
+        for _ in 0..200u64 { let _ = a.advance(0.016) }
+        assert a.looks.warmth == warm && a.looks.heat == hot && !a.advance(0.016)
+        assert (backdrop(a) == quiet) == (mode == .Off)
+    }
+    assert mixed(0x102030, 0x304050, 0.0) == 0x102030 && mixed(0x102030, 0x304050, 1.0) == 0x304050 && mixed(0x102030, 0x304050, 0.5) == 0x203040
+}

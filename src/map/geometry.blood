@@ -1,0 +1,49 @@
+/// Rectangles of the map: where a cell sits in its frame and what is under a point.
+namespace shinku
+
+/// The frame around a cell: its parent, at rest or where that is now, else the whole map.
+pub fn frame_of(cs: Vec<Cell>, frame: u32, w: f32, h: f32, at_rest: bool) -> ui.Rect {
+    if frame == NONE { return ui.Rect.new(0.0, 0.0, w, h) }
+    let parent = cs[frame.to_u64()]
+    if at_rest { parent.place.rect } else { parent.place.drawn }
+}
+
+/// `r` as fractions of `whole`.
+pub fn part_of(r: ui.Rect, whole: ui.Rect) -> ui.Rect {
+    // A frame of no width or height would divide by zero.
+    let w = std.num.max(whole.w, 0.001)
+    let h = std.num.max(whole.h, 0.001)
+    ui.Rect.new((r.x - whole.x) / w, (r.y - whole.y) / h, r.w / w, r.h / h)
+}
+
+/// The rectangle that the fractions `r` stand for inside `whole`.
+pub fn part_in(r: ui.Rect, whole: ui.Rect) -> ui.Rect {
+    ui.Rect.new(whole.x + r.x * whole.w, whole.y + r.y * whole.h, r.w * whole.w, r.h * whole.h)
+}
+
+/// How far a cell still is from its place, in fractions of its frame.
+pub fn Cell.distance_to_rest(c: Cell) -> f32 {
+    let (now, rest) = (c.place.now, c.place.rest)
+    let across = std.num.max((rest.x - now.x).abs(), (rest.w - now.w).abs())
+    let down = std.num.max((rest.y - now.y).abs(), (rest.h - now.h).abs())
+    std.num.max(across, down)
+}
+
+/// Moves `r` along with `from` as that becomes `to`.
+pub fn carry(r: ui.Rect, from: ui.Rect, to: ui.Rect) -> ui.Rect { part_in(part_of(r, from), to) }
+
+/// Part of the way from `a` to `b`; `a` at 0.
+pub fn between(a: ui.Rect, b: ui.Rect, k: f32) -> ui.Rect {
+    ui.Rect.new(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.w + (b.w - a.w) * k, a.h + (b.h - a.h) * k)
+}
+
+/// The cell at a point. Cells come after their frames, so the last one found is the one in front.
+pub fn hit(cs: Vec<Cell>, x: f32, y: f32) -> Option<u64> {
+    let i = cs.len()
+    while i > 0 {
+        i -= 1
+        let r = cs[i].place.drawn
+        if x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h { return .Some(i) }
+    }
+    .None
+}

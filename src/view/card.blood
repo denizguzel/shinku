@@ -1,0 +1,106 @@
+/// The card about the picked folder or file, with what can be done with it.
+namespace shinku
+
+priv fn card(a: App, mut v: ui.View<Msg>, w: f32) {
+    let .Some(node) = a.picked() else { return }
+    let side: f32 = 16.0
+    let end: f32 = if a.window.h < 695.0 { 10.0 } else { 16.0 }
+    let style = v.style(ui.Style { radius: 12.0, bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(mood(a, 0x382c2e, 0x8a2b38, 0xff5a4d), 1.0)) })
+    v.col("card", ui.Box { w: .Fixed(w), gap: 3.0, pad: ui.Insets { left: side, top: end, right: side, bottom: end }, style }) { mut v =>
+        let item = a.item()
+        card_head(a, mut v, w - 34.0, node, item)
+        card_names(a, mut v, w, node, item)
+        card_size(a, mut v, w, node)
+        card_advice(a, mut v, node, item)
+        gap(mut v, "endGap", if a.window.h < 695.0 { 6.0 } else { 12.0 })
+        card_reason(a, mut v, w, node)
+        card_actions(a, mut v, w - 34.0, node)
+    }
+}
+
+priv fn card_head(a: App, mut v: ui.View<Msg>, w: f32, node: u32, item: Option<Item>) {
+    v.row("head", ui.Box { w: .Fixed(w), align: .Center }) { mut v =>
+        say(mut v, "kind", if item is .Some(it) { it.kind.label() } else { "A single large file" }, 12.0, ui.FACE_MEDIUM, 0.72)
+        v.space()
+        if a.disk.parent(node) != a.map.focus {
+            plain_button(mut v, "locate", "Locate", 62.0, 23.0, .Map(.Locate))
+            v.spacer("apart", .Fixed(5.0), .Fixed(1.0))
+        }
+        plain_button(mut v, "close", "Close", 52.0, 23.0, .Back)
+    }
+}
+
+priv fn card_names(a: App, mut v: ui.View<Msg>, w: f32, node: u32, item: Option<Item>) {
+    let name = if item is .Some(it) { title(a.disk, it) } else { a.disk.name(node) }
+    let short = fit(mut v, name, w - 36.0, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), .Middle)
+    say(mut v, "name", short, 15.0, ui.FACE_SEMIBOLD, 1.0)
+    let path = fit(mut v, path_text(a, node), w - 38.0, ui.Font.sized(11.5, ui.FACE_REGULAR), .Front)
+    say(mut v, "path", path, 11.5, ui.FACE_REGULAR, 0.68)
+}
+
+priv fn card_size(a: App, mut v: ui.View<Msg>, w: f32, node: u32) {
+    let text = size_text(a.disk.bytes(node))
+    let dir = a.disk.is_dir(node)
+    v.row("sizeRow", ui.Box { w: .Fixed(w - 34.0), gap: 4.0, align: .Center }) { mut v =>
+        // A long number makes room for the two buttons beside it.
+        let crowded = has_folder_actions() && dir && v.measure_text(text, ui.Font.sized(32.0, SERIF)) > w - 170.0
+        say(mut v, "size", text, if crowded { 22.0 } else { 32.0 }, SERIF, 1.0)
+        if !has_folder_actions() { return }
+        v.space()
+        if dir { plain_button(mut v, "open", "Open", 48.0, 26.0, .Folder(.Open)) }
+        plain_button(mut v, "copy", "Copy Path", 76.0, 26.0, .Folder(.CopyPath))
+    }
+}
+
+/// How old the folder is and what happens to it, or why there is no advice.
+priv fn card_advice(a: App, mut v: ui.View<Msg>, node: u32, item: Option<Item>) {
+    let .Some(it) = item else {
+        say(mut v, "advice", "Only you know if it is still needed", 12.5, ui.FACE_REGULAR, 0.72)
+        return
+    }
+    if !a.reading() && it.kind != .Tree { say(mut v, "age", "Last change ${age_text(it.age_days(a.disk.now))}", 12.5, ui.FACE_REGULAR, 0.72) }
+    let asked = a.confirming(.Folder(node))
+    let warns = asked && it.kind != .Tree && a.disk.reclaimable(node) > 0
+    let advice = if it.kind == .Tree { "Only for looking · nothing is moved" }
+        else if a.disk.reclaimable(node) == 0 { "Hidden by the filters" }
+        else if asked { a.warning() }
+        else { a.disk.remedy(it) }
+    say(mut v, "advice", advice, 12.5, if warns { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if warns { 1.0 } else { 0.72 })
+}
+
+/// What went wrong, or why the folder has to stay.
+priv fn card_reason(a: App, mut v: ui.View<Msg>, w: f32, node: u32) {
+    let kept = if a.removal.mode != .Off && a.disk.can_remove(node) { fit(mut v, a.kept(node), w - 36.0, ui.Font.sized(12.0, ui.FACE_MEDIUM), .Middle) } else { "" }
+    let reason = if a.panel.note != "" { a.panel.note.clone() } else { kept }
+    if reason == "" { return }
+    say(mut v, "reason", reason, 12.0, ui.FACE_MEDIUM, 0.9)
+    gap(mut v, "reasonGap", 8.0)
+}
+
+priv fn card_actions(a: App, mut v: ui.View<Msg>, w: f32, node: u32) {
+    v.row("actions", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+        let can = a.can_remove(node)
+        if can {
+            let asked = a.confirming(.Folder(node))
+            let style = danger(mut v, asked, if a.reading() { 0.4 } else { 1.0 })
+            v.button_box("remove", remove_label(a, asked), .Fixed(w - 84.0), .Fixed(34.0), style, .Removal(.Remove))
+        }
+        let os = std.os.target_os()
+        let label = if can { "Reveal" } else if os == 2 { "Show in File Explorer" } else if std.os.linux() { "Show parent" } else { "Show in Finder" }
+        plain_button(mut v, "reveal", label, if can { 76.0 } else { w }, 34.0, .Folder(.Reveal))
+    }
+}
+
+priv fn remove_label(a: App, asked: bool) -> str {
+    if a.reading() { "Scanning…" }
+    else if !a.idle() { if a.removal.mode == .Forever { "Deleting…" } else { "Moving…" } }
+    else if a.removal.mode == .Forever { if asked { "Confirm: delete for good" } else { "Delete for good" } }
+    else if asked { "Confirm the move" }
+    else { "Move to ${bin_name()}" }
+}
+
+/// A button on the card, which is lighter than the everyday one.
+priv fn plain_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, move msg: Msg) {
+    let style = v.style(ui.Style { color: .Some(ink(BONE, 0.92)), bg: .Some(ink(0x332a2c, 1.0)), hover_bg: .Some(ink(0x453a3c, 1.0)), ..pill(13.0, ui.FACE_MEDIUM, 8.0, 2.0, 4.0) })
+    v.button_box(key, label, .Fixed(w), .Fixed(h), style, move msg)
+}

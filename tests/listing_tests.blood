@@ -1,0 +1,127 @@
+/// The parts of the listing that need no certain system, and how the workers of a scan end.
+namespace shinku
+
+priv const TAG: str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+priv fn tagged(folder: str) -> bool needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_path_bytes(std.bytes.of_str(folder).view_of(), false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        cache_tag_inode(dir) is .Some(_)
+    } catch { std.os.Errno { .. } => false }
+}
+
+test "a cache tag is a real file with the signature, not only the name" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("shinku")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for name in ["whole", "short", "other", "folder/CACHEDIR.TAG", "link", "pipe"] { std.sys.Fs.make_dir_all("$root/$name")? }
+        std.sys.write_text("$root/whole/CACHEDIR.TAG", "$TAG\n# more")?
+        std.sys.write_text("$root/short/CACHEDIR.TAG", TAG[0..42].clone())?
+        std.sys.write_text("$root/other/CACHEDIR.TAG", "${TAG[0..42]}0")?
+        assert run_tool("ln", ["-s", "$root/whole/CACHEDIR.TAG", "$root/link/CACHEDIR.TAG"]) == ""
+        // Must not block.
+        assert run_tool("mkfifo", ["$root/pipe/CACHEDIR.TAG"]) == ""
+        assert tagged("$root/whole")
+        for name in ["short", "other", "folder", "link", "pipe", "missing"] { assert !tagged("$root/$name") }
+    }
+}
+
+test "only long paths are opened in the verbatim form" {
+    let deep = "C:/"
+    while deep.len() < 250 { deep.push("folder name/") }
+    assert win_open_path("C:/Users/x/").len() == win_wide("C:/Users/x/").len()
+    assert win_open_path(deep).len() == win_wide(deep).len() + 4
+    assert win_open_path("//server/share/${deep[3..deep.len()]}").len() == win_wide("//server/share/${deep[3..deep.len()]}").len() + 6
+    assert win_open_path("//?/$deep").len() == win_wide("//?/$deep").len()
+}
+
+test "a name of Windows becomes UTF-8, and a lone surrogate is refused" {
+    let out = std.bytes.Bytes.new()
+    for text in ["a", "şöför", "真紅", "🎈x"] {
+        let raw = std.bytes.Bytes.new()
+        for unit in std.utf16.utf8_to_utf16(text) { raw.push_u16_le(unit) }
+        assert win_name(raw.view_of(), 0, raw.len(), mut out)
+        assert std.text.from_utf8_lossy(out.view_of()) == text
+    }
+    for units in [[0xD800u16, 0x61u16], [0xDC00u16, 0xD800u16], [0x61u16, 0xD83Cu16]] {
+        let raw = std.bytes.Bytes.new()
+        for unit in units { raw.push_u16_le(unit) }
+        assert !win_name(raw.view_of(), 0, raw.len(), mut out)
+    }
+}
+
+test "a record of getattrlistbulk gives its attributes in order" {
+    let b = std.bytes.Bytes.new()
+    // Length, then the returned sets: common, volume, directory, file, fork.
+    for n in [96u32, 0x8204_040B, 0, 0, 0x5, 0x1100] { b.push_u32_le(n) }
+    // The name, 68 bytes from here, 4 long with its NUL.
+    b.push_u32_le(68)
+    b.push_u32_le(4)
+    b.push_u32_le(7)
+    b.push_u32_le(1)
+    b.push_u64_le(11)
+    b.push_u64_le(12)
+    b.push_u32_le(0)
+    b.push_u64_le(99)
+    b.push_u32_le(2)
+    b.push_u64_le(8192)
+    b.push_u64_le(55)
+    b.push_u32_le(3)
+    assert b.len() == 92
+    b.push_str("abc")
+    b.push_byte(0)
+    let e = bulk_entry(b.view_of(), 0)
+    assert !e.unreadable && e.next == 96 && e.name_from == 92 && e.name_to == 95
+    assert e.kind == .File && e.kind != .Folder && e.volume == 7 && e.changed == 11 && e.changed_nanos == 12
+    assert e.file_id == 99 && e.names == 2 && e.bytes == 8192 && e.copy_id == 55 && e.copies == 3
+}
+
+/// 40 folders, each with 60 in it and a file in every fifth.
+priv fn many_folders(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..40u32 {
+        for j in 0..60u32 {
+            std.sys.Fs.make_dir_all("$root/$i/$j")?
+            if j % 5 == 0 { std.sys.write_text("$root/$i/$j/file", "x")? }
+        }
+    }
+}
+
+test "every scan ends and finds the same, however the workers share the folders" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("shinku")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        many_folders(root)?
+        let first = read_disk(root)
+        assert first.files == 480 && first.nodes.len() == 2441 && first.unplaced.folders.len() == 0
+        for _ in 0..60 {
+            let d = read_disk(root)
+            assert d.files == 480 && d.nodes.len() == 2441 && d.bytes(0) == first.bytes(0) && d.unplaced.folders.len() == 0
+        }
+    }
+}
+
+test "a cancelled scan ends and closes its queue" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("shinku")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        many_folders(root)?
+        for before in [true, false, false, false] {
+            let d = Disk.new(root, 0)
+            let scan = Scan.new()
+            defer (move scan).close()
+            if before { scan.cancel() }
+            scope {
+                let reader = fork { scan.run(root) }
+                if !before { scan.cancel() }
+                while scan.next() is .Some(b) { d.merge(move b) }
+                reader.join_ok()
+            }
+            assert !scan.merge_into(mut d, 1_000_000)
+            if before { assert d.nodes.len() == 1 }
+        }
+    }
+}

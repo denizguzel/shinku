@@ -1,0 +1,127 @@
+namespace shinku
+
+priv const LXSS: str = "\r
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\r
+    DefaultDistribution    REG_SZ    {a}\r
+\r
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\{a}\r
+    Version    REG_DWORD    0x2\r
+    BasePath    REG_SZ    C:\\Users\\Zoë Q\\AppData\\Local\\wsl\\{a}\r
+    DistributionName    REG_SZ    Ubuntu\r
+    VhdFileName    REG_SZ    ext4.vhdx\r
+\r
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\{b}\r
+    DistributionName    REG_SZ    Debian Test\r
+    BasePath    REG_SZ    \\\\?\\D:\\WSL\\Debian\r
+"
+
+test "distributions come from the registry when their disk is below the root" {
+    let all = parse_distros(LXSS, "C:/")
+    assert all.len() == 1 && all[0].name == "Ubuntu"
+    assert all[0].file == "c:/users/zoë q/appdata/local/wsl/{a}/ext4.vhdx"
+    let other = parse_distros(LXSS, "d:/wsl")
+    assert other.len() == 1 && other[0].name == "Debian Test" && other[0].file == "d:/wsl/debian/ext4.vhdx"
+    assert parse_distros(LXSS, "C:/Users/Zo").is_empty()
+    assert parse_distros("", "C:/").is_empty()
+}
+
+/// What the scanner in a distribution sends: the root with `home`, and in it a large file and a hard link.
+priv fn sample() -> Batch {
+    let inner = Batch.new()
+    inner.add_child(1, std.bytes.of_str("home").view_of(), true, 0, 0)
+    inner.folders.push(ListedFolder { id: 0, small_bytes: 700, files: 2, changed: 6, markers: 0, children: Span { end: 1 } })
+    inner.add_child(2, std.bytes.of_str("dump.sql").view_of(), false, 2_500_000, 8)
+    inner.shared.push(SharedFile { key: 13, node: 1, bytes: 8192 })
+    inner.folders.push(ListedFolder { id: 1, small_bytes: 300, files: 2, changed: 8, markers: 0, children: Span { start: 1, end: 2 }, shared: Span { end: 1 }, denied: true })
+    inner
+}
+
+test "a batch from a distribution becomes part of the Windows scan" {
+    let raw = sample().encode()
+    assert try { batch_size(raw.view_of())? == Option.Some(raw.len()) } catch { std.Malformed { .. } => false }
+    assert try { batch_size(raw.view_range(0, raw.len() - 1))?.is_none() } catch { std.Malformed { .. } => false }
+    let s = Scan.new()
+    let d = Disk.new("C:/Users", 0)
+    let node = s.new_id()
+    let first = Batch.new()
+    first.mounts.push(Mount { node, place: "//wsl.localhost/Ubuntu", file: "ext4.vhdx" })
+    d.merge(move first)
+    let r = Reader { ids: [node], volume: 1u64 << 63 }
+    // It can arrive before Windows lists the folder with the disk file.
+    let got = try { d.merge(r.decode(s, raw.view_of())?); true } catch { std.Malformed { .. } => false }
+    assert got && d.bytes(0) == 0
+    let host = Batch.new()
+    host.add_child(node, std.bytes.of_str("WSL · Ubuntu").view_of(), true, 10_000_000, 0)
+    host.folders.push(ListedFolder { id: 0, files: 1, changed: 0, markers: 0, children: Span { end: 1 } })
+    d.merge(move host)
+    let used: u64 = 700 + 300 + 2_500_000 + 8192
+    assert d.bytes(0) == used && d.bytes(node) == used
+    d.finish()
+    // The disk file is larger than what is in it, and nothing counts twice.
+    assert d.bytes(0) == 10_000_000 && d.bytes(node) == 10_000_000
+    let home = r.ids[1]
+    assert d.path(home) == "//wsl.localhost/Ubuntu/home" && d.path(node) == "//wsl.localhost/Ubuntu"
+    assert d.below(home) == "/WSL · Ubuntu/home"
+    assert d.unreadable.len() == 1 && d.unreadable[0] == home
+    (move s).close()
+}
+
+test "a distribution that cannot be read stays one large file" {
+    let d = Disk.new("C:/Users", 0)
+    let first = Batch.new()
+    first.mounts.push(Mount { node: 1, place: "//wsl.localhost/Alpine", file: "ext4.vhdx" })
+    d.merge(move first)
+    let host = Batch.new()
+    host.add_child(1, std.bytes.of_str("WSL · Alpine").view_of(), true, 10_000_000, 0)
+    host.folders.push(ListedFolder { id: 0, files: 1, changed: 0, markers: 0, children: Span { end: 1 } })
+    d.merge(move host)
+    d.finish()
+    assert d.bytes(0) == 10_000_000 && d.bytes(1) == 10_000_000
+    assert d.name(d.nodes[1].first_child) == "ext4.vhdx"
+}
+
+test "a damaged stream is refused" {
+    let s = Scan.new()
+    let raw = sample().encode()
+    // The range of names, the numbers of folders and the magic number.
+    for at in [0u64, 11, 28, 20 + 24, 20 + 2 * FOLDER_SIZE + 12] {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(raw.view_of())
+        let one: [u8] = bad.slice_mut(at, at + 4)
+        for i in 0..4 { one[i] = 0xFE }
+        let r = Reader { ids: [1], volume: 0 }
+        assert try {
+            let whole = batch_size(bad.view_of())?
+            if whole.is_some() { let _ = r.decode(s, bad.view_of())? }
+            false
+        } catch { std.Malformed { .. } => true }
+    }
+    (move s).close()
+}
+
+test "only running distributions are read, and the others get a button" {
+    let found = parse_distros(LXSS, "c:/")
+    mark_running(mut found, "D\0e\0b\0i\0a\0n\0\r\0\n\0U\0b\0u\0n\0t\0u\0\r\0\n\0")
+    assert found[0].running
+    mark_running(mut found, "Ubuntu-24.04\r\n")
+    assert !found[0].running
+    let window = App.new("C:/Users", Disk.new("C:/Users", 0))
+    let notice = Batch.new()
+    notice.stopped_distros.push("Ubuntu")
+    window.disk.merge(move notice)
+    window.disk.merge(one(0, NONE, 100))
+    window.resize(1440.0, 900.0)
+    window.scan_merged(false)
+    let page = ui.Scene.open<Msg>(2048, window.window.w, window.window.h)
+    let shell = ui.Window.headless(.Dark)
+    let _ = page.step_with(window, mut shell, ui.OutlineText {}, draw)
+    page.input_with(mut window, .Down { x: 100.0, y: 880.0 }, draw, test_action)
+    page.input_with(mut window, .Up { x: 100.0, y: 880.0 }, draw, test_action)
+    assert window.scan.wake && window.reading()
+}
+
+test "paths of a distribution name it" {
+    assert wsl_place("//wsl.localhost/Ubuntu/home/deniz") == Option.Some(("Ubuntu", "/home/deniz"))
+    assert wsl_place("//wsl.localhost/Ubuntu") == Option.Some(("Ubuntu", "/"))
+    assert wsl_place("C:/Users/deniz").is_none()
+}

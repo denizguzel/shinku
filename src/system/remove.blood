@@ -1,0 +1,86 @@
+/// Removes a folder after a last look at it. No other file of Shinku removes anything of the user's.
+namespace shinku
+
+shareable extern service Remover {
+    /// In src/system/remove.c, which can run on any thread. It checks the folder's id itself.
+    @target(os: "windows") fn remove(@ptr path: [u16], id: u64, forever: u32) -> i32 = "shinku_remove"
+}
+
+priv const MOVED: str = "Changed since the scan, or out of reach. Rescan first."
+
+/// The only way to remove something. Returns what went wrong, or nothing. It trusts nobody: the
+/// window has asked the same questions before, but the disk can have changed since.
+pub fn remove_folder(path: str, identity: FolderId, forever: bool, home: str, own: str) -> str needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder, Remover } {
+    // Without these there is no telling what to protect.
+    if home == "" { return KEEP_UNSURE }
+    let kept = keep_reason(path, identity, forever, home, own)
+    if kept != "" { return kept }
+    if wsl_place(std.text.replace(path, "\\", "/")) is .Some(at) { return if std.os.target_os() == 2 { remove_in_wsl(at.0, at.1, identity) } else { KEEP_UNSURE } }
+    if std.os.target_os() == 2 { return remove_on_windows(path, identity, forever) }
+    if !same_folder(path, identity) { return MOVED }
+    let odd = odd_place(path, identity)
+    if odd != "" { return odd }
+    if forever { delete_path(path) } else { trash_path(path) }
+}
+
+/// A path through a link can lead into the system although its name looks harmless, and a disk that
+/// is mounted at the folder is more than the folder.
+fn odd_place(path: str, identity: FolderId) -> str needs { std.os.Libc } {
+    let at = std.path.parent(path) ?? "/"
+    let first = true
+    while at != "/" && at != "" {
+        let st = std.sys.zero_stat()
+        if std.os.lstat_code(at, mut st) != 0 || (std.sys.stat_mode(st) & 0xF000) != 0x4000 { return "The path goes through a link. Scan the real folder." }
+        if first && std.sys.stat_dev(st) != identity.device { return "Another disk is mounted here." }
+        first = false
+        at = std.path.parent(at) ?? "/"
+    }
+    ""
+}
+
+/// Returns what went wrong, or nothing.
+priv fn remove_on_windows(path: str, identity: FolderId, forever: bool) -> str needs { Remover } {
+    if std.os.target_os() != 2 { return MOVED }
+    let wide = win_wide(path)
+    match Remover.remove(wide.view_of(), identity.ino, if forever { 1 } else { 0 }) {
+        0 => ""
+        1 => MOVED
+        2 => "The Recycle Bin cannot take it. Nothing was removed."
+        3 => if forever { "Some files are in use. Close the app, then rescan." } else { "In use. Close the app and try again." }
+        4 => if forever { "Windows protects some of the files. Rescan to see what is left." } else { "Windows does not let you move this folder." }
+        5 => "Has files that are only online. Nothing was removed."
+        7 => KEEP_SYSTEM
+        _ => if forever { "Could not delete everything. Rescan to see what is left." } else { "Windows could not move this folder." }
+    }
+}
+
+/// Whether `path` still is the folder that the scan saw, with nothing added to it or taken from it
+/// since. A link in its place is not that folder.
+fn same_folder(path: str, identity: FolderId) -> bool needs { std.os.Libc } {
+    // Without both numbers one folder cannot be told from another.
+    if identity.device == 0 || identity.ino == 0 { return false }
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 || (std.sys.stat_mode(st) & 0xF000) != 0x4000 { return false }
+    let changed = std.sys.stat_mtime(st)
+    std.sys.stat_dev(st) == identity.device && std.sys.stat_ino(st) == identity.ino && changed.sec == identity.seconds.to_i64() && changed.nsec == identity.nanos.to_i64()
+}
+
+/// Whether the text of a path names one certain folder. A replacement character may stand for bytes
+/// that are not UTF-8, and would then name another one.
+priv fn exact(path: str) -> bool { path.starts_with("/") && path.len() > 1 && !path.contains("\u{FFFD}") }
+
+/// Returns what went wrong, or nothing.
+fn trash_path(path: str) -> str needs { std.sys.Process } {
+    if std.os.target_os() == 1 { return run_tool("/usr/bin/trash", [path.clone()]) }
+    if !std.os.linux() { return "There is no Trash on this system" }
+    if !exact(path) { return "This path cannot go to the Trash safely" }
+    run_tool("gio", ["trash", "--", path.clone()])
+}
+
+/// Deletes a folder for good. `rm` removes links and not what they lead to, and with this option it
+/// stays out of disks that are mounted inside.
+fn delete_path(path: str) -> str needs { std.sys.Process } {
+    if !exact(path) { return "Cannot safely delete this path" }
+    let problem = run_tool("/bin/rm", [if std.os.target_os() == 1 { "-rfx" } else { "-rf" }, if std.os.target_os() == 1 { "--" } else { "--one-file-system" }, path.clone()])
+    if problem == "" { "" } else { "Could not delete everything. Rescan to see what is left." }
+}

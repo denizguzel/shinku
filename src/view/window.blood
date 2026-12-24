@@ -1,0 +1,51 @@
+/// Puts the window together: header, map and footer on the left, the panel on the right.
+namespace shinku
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    shortcuts(mut v)
+    let (w, h) = a.map_size()
+    let backed = v.style(ui.Style { bg: .Some(backdrop(a)) })
+    v.row("root", ui.Box { h: .Fill, style: backed }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(w + PAD), h: .Fill, pad: ui.Insets { left: PAD, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            header(a, mut v, w)
+            warning_band(a, mut v, w)
+            map_area(a, mut v, w, h)
+            footer(a, mut v, w)
+        }
+        if std.os.target_os() == 2 {
+            v.col("side", ui.Box { w: .Fixed(PANEL_W), h: .Fill }) { mut v =>
+                caption_buttons(mut v)
+                panel(a, mut v)
+            }
+        } else { panel(a, mut v) }
+    }
+}
+
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    if has_folder_actions() {
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Folder(.Open))
+        // Ctrl+Shift+C is "Copy as path" in File Explorer; Finder uses Option.
+        let mac = std.os.target_os() == 1
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: mac, shift: !mac }, .Folder(.CopyPath))
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Scan(.Rescan))
+}
+
+/// The map takes the pointer.
+priv fn map_area(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let style = v.style(ui.Style { clip_children: true })
+    v.stack("map", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
+        map(a, mut v, w, h)
+        map_frame(a, mut v, w, h)
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Move => .Send(.Map(.Hover { x: e.x, y: e.y }))
+            .Down { button: .Left, .. } => .Send(.Map(.Press { x: e.x, y: e.y }))
+            .Up { button: .Left } => .Send(.Map(.Release { x: e.x, y: e.y }))
+            .Cancel | .Leave => .Send(.Map(.Leave))
+            _ => .Pass
+        }
+    }
+}

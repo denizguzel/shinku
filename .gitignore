@@ -1,0 +1,12 @@
+# Blood's store and fetched packages
+.blood/
+
+# Build output
+/ir-win/
+/dist/
+/release/
+/shinku
+
+# Claude Code: agent worktrees and personal settings
+/.claude/worktrees/
+/.claude/settings.local.json

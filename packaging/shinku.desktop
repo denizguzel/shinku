@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Shinku
+Comment=See what fills your disk
+Exec=shinku
+Icon=shinku
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disk;space;usage;cleanup;cache;

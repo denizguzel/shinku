@@ -1,0 +1,53 @@
+/// `--time`, and the headless scan that the other reports share.
+namespace shinku
+
+/// How long merging may go on before the scan is looked at again.
+priv const MERGE_BUDGET_NS: u64 = 1_000_000_000
+
+/// A finished disk and what it cost.
+priv struct Timed { disk: Disk, read_ms: u64, finish_ms: u64 }
+
+priv fn ms_since(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }
+
+/// Reads `root` to the end without a window.
+priv fn scan_all(root: str, now: u32) -> Timed needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process } {
+    let disk = Disk.new(root, now)
+    let scan = Scan.new()
+    defer (move scan).close()
+    let start = std.perf.now_ns()
+    scope {
+        let reader = fork { scan.run(root) }
+        while scan.merge_into(mut disk, MERGE_BUDGET_NS) {
+            try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled {} => break }
+        }
+        reader.join_ok()
+    }
+    let read_ms = ms_since(start)
+    let finishing = std.perf.now_ns()
+    disk.finish()
+    Timed { disk: move disk, read_ms, finish_ms: ms_since(finishing) }
+}
+
+/// Writes a report to the output. 1 when that fails.
+fn print(out: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+/// `shinku ROOT --time` prints what was found and how long it took.
+fn time_scan(root: str, now: u32) -> u8 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Stdio } {
+    let t = scan_all(root, now)
+    let d: view Disk = t.disk
+    let out = "${count_text(d.files)} files, ${count_text(d.nodes.len())} nodes, ${count_text(d.unreadable.len())} private, ${size_text(d.bytes(0))}, ${size_text(d.reclaimable(0))} to clean up in ${d.items.len() - d.worktrees.len()} items\n"
+    out.push("read ${t.read_ms} ms, finish ${t.finish_ms} ms\n")
+    if std.os.target_os() == 2 { out.push("Sizes are space used on disk. A hard-linked file counts once.\n") }
+    out.push("  ${d.worktrees.len()} linked worktrees\n")
+    for k in KINDS {
+        let sum = d.kind_totals[k.ix()]
+        if sum.count > 0 { out.push("  ${size_text(sum.bytes)}\t${sum.count}\t${k.label()}\n") }
+    }
+    for name in d.stopped_distros { out.push("WSL distribution $name is not running, so its disk counts as one file.\n") }
+    print(out)
+}

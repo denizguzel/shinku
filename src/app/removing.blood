@@ -1,0 +1,139 @@
+/// Removing the picked folder or the selection, and what the answers change.
+namespace shinku
+
+/// Seconds that the cell of a removed folder stays on the map while its liquid runs out.
+priv const EMPTY_TIME: f32 = 0.95
+
+/// How the removal of a selection goes.
+pub struct Progress {
+    /// Removals that have not answered yet.
+    left: u64
+    failed: u64 = 0
+    problem: str = ""
+    /// The bytes of the folders that are gone.
+    moved: u64 = 0
+}
+
+/// The bytes of the selection that are gone while the rest goes.
+fn App.removed_so_far(a: App) -> u64 {
+    match a.activity {
+        .RemovingSelection(p) => p.moved
+        _ => 0
+    }
+}
+
+/// Removals of the selection that have not answered.
+fn App.removals_left(a: App) -> u64 {
+    match a.activity {
+        .RemovingSelection(p) => p.left
+        _ => 0
+    }
+}
+
+priv fn App.remove_job(a: App, node: u32) -> Job {
+    .Remove { node, path: a.disk.path(node), identity: a.disk.identity(node), forever: a.removal.mode == .Forever }
+}
+
+/// Removes the picked folder, on the second request.
+fn App.remove_picked(mut a: App) {
+    if !a.idle() { return }
+    let .Some(it) = a.item() else { return }
+    if !a.can_remove(it.node) { return }
+    if !a.removal.confirm(.Folder(it.node)) { return }
+    a.activity = .Removing(it.node)
+    a.outbox.jobs.push(a.remove_job(it.node))
+}
+
+/// Removes the reviewed selection. Deleting for good takes a second request.
+fn App.remove_selected(mut a: App) {
+    if !a.idle() || !a.reviewing() { return }
+    let nodes = a.selected()
+    if a.removal.mode == .Forever && !a.removal.confirm(.Selection(nodes.clone())) { return }
+    // Every folder is checked before the first one is queued: all of the selection goes or none of it.
+    for node in nodes {
+        if !a.can_remove(node) {
+            a.choice = .Nothing
+            a.panel.note = "The selection changed. Check it once more."
+            return
+        }
+    }
+    a.activity = .RemovingSelection(Progress { left: nodes.len() })
+    for node in nodes { a.outbox.jobs.push(a.remove_job(node)) }
+}
+
+fn App.removal_answered(mut a: App, node: u32, move problem: str) {
+    if a.activity is .RemovingSelection(_) { a.selection_answered(node, move problem) }
+    else { a.folder_answered(node, move problem) }
+}
+
+/// One removal of the selection answered. The last answer sums them all up.
+priv fn App.selection_answered(mut a: App, node: u32, move problem: str) {
+    let was = std.mem.replace(mut a.activity, .Idle)
+    let .RemovingSelection(progress) = move was else { return }
+    if problem == "" {
+        progress.moved += a.disk.bytes(node)
+        let _ = a.take_out(node)
+    } else {
+        progress.failed += 1
+        progress.problem = move problem
+    }
+    progress.left -= 1
+    if progress.left > 0 {
+        a.activity = .RemovingSelection(move progress)
+        return
+    }
+
+    let moved = progress.moved
+    let done = if a.removal.mode == .Forever { "deleted" } else { "moved to the ${bin_name()}" }
+    a.panel.note = if progress.failed == 0 { "${size_text(moved)} $done." }
+        else { "${size_text(moved)} $done · ${progress.failed} failed: ${progress.problem}" }
+    a.choice = .Nothing
+    a.after_removal(moved)
+}
+
+/// The answer to the removal of the picked folder.
+priv fn App.folder_answered(mut a: App, node: u32, move problem: str) {
+    if a.activity is .Removing(_) { a.activity = .Idle }
+    if problem != "" {
+        a.panel.note = move problem
+        return
+    }
+    // The size is gone from the tree once the folder is taken out.
+    let bytes = a.disk.bytes(node)
+    let in_wsl = a.take_out(node)
+    let size = size_text(bytes)
+    a.panel.note = if in_wsl { "$size deleted in WSL. Compact its disk file to give the space back." }
+        else if a.removal.mode == .Forever { "$size deleted." }
+        else { "$size is in the ${bin_name()}. Empty it to free the space." }
+    a.after_removal(bytes)
+}
+
+/// Takes a removed folder out of the tree. True when it was in a WSL disk.
+priv fn App.take_out(mut a: App, node: u32) -> bool {
+    let in_wsl = wsl_place(a.disk.path(node)).is_some()
+    // A move to the bin frees nothing, and the disk file of WSL does not shrink by itself.
+    if a.removal.mode == .Forever && !in_wsl {
+        a.context.volume.free = std.num.min(a.context.volume.free + a.disk.bytes(node), a.context.volume.total)
+    }
+    a.disk.remove(node)
+    in_wsl
+}
+
+priv fn App.after_removal(mut a: App, bytes: u64) {
+    a.removal.removed_bytes += bytes
+    if a.three_d.is_open() { a.panel.folders_in_3d = true }
+    a.choice = .Nothing
+    a.refilter()
+    if !a.three_d.is_folded() {
+        a.lay_out(true)
+        return
+    }
+    // The cells empty where they are before the map closes the gap.
+    a.map.closing = EMPTY_TIME
+    for c in mut a.map.cells {
+        if c.liquid.level > c.liquid.target {
+            c.splash(0.0, 90.0)
+            c.liquid.roughness = 1.0
+        }
+    }
+}

@@ -1,0 +1,60 @@
+/// Lists a folder on Linux: the names, then what each one is.
+namespace shinku
+
+priv const ENOENT_CODE: i32 = 2
+priv const EPERM_CODE: i32 = 1
+priv const ENOSYS_CODE: i32 = 38
+
+/// `STATX_ATTR_MOUNT_ROOT`: also set for a bind mount, which stays on the same device.
+priv const MOUNT_ROOT: u64 = 0x2000
+
+fn Scan.list_linux(s: Scan, job: Work, dir: std.os.DirFd, mut buf: std.bytes.Bytes, mut out: Batch, mut me: ListedFolder, mut pending: Vec<Work>) needs { std.os.Libc } fails { std.os.Errno } {
+    let device = std.sys.stat_dev(dir.borrow().fstat()?)
+    let cursor = std.os.DirCursor.new()
+    let st = std.os.zero_statx()
+    while cursor.next(dir, mut buf, CHUNK)? is .Some(found) {
+        if s.stopped() { break }
+        try {
+            let e = linux_entry(dir, buf, found.name_off, found.name_len, device, mut st)?
+            // What is mounted here belongs to another file system, whatever it is.
+            if e.mounted { me.skipped = true }
+            else { s.take_entry(job, dir, e, buf.view_range(found.name_off, found.name_off + found.name_len), mut out, mut me, mut pending) }
+        } catch {
+            // A name that has vanished is no loss.
+            std.os.Errno { code } => if code != ENOENT_CODE { me.denied = true }
+        }
+    }
+}
+
+priv fn unix_kind(mode: u32) -> EntryKind {
+    match mode & 0xF000 {
+        0x8000 => .File
+        0x4000 => .Folder
+        _ => .Other
+    }
+}
+
+priv fn linux_entry(dir: std.os.DirFd, buf: std.bytes.Bytes, at: u64, len: u64, device: u64, mut st: std.os.StatxBuf) -> Entry needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        dir.statx_in(buf, at, len, std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC, std.os.STATX_LITE_MTIME, mut st)?
+        return Entry {
+            next: 0, kind: unix_kind(st.mode.to_u32())
+            mounted: st.dev() != device || (st.attributes & MOUNT_ROOT) != 0
+            volume: st.dev(), file_id: st.ino, names: st.nlink, bytes: st.blocks * 512
+            changed: unix_time(st.mtime_sec), changed_nanos: st.mtime_nsec
+        }
+    } catch {
+        // Old kernels and some sandboxes have no statx.
+        std.os.Errno { code } => if code != ENOSYS_CODE && code != EPERM_CODE { fail std.os.Errno { code } }
+    }
+    let old = std.sys.zero_stat()
+    dir.fstatat_in(buf, at, len, mut old, std.os.AT_SYMLINK_NOFOLLOW)?
+    let written = std.sys.stat_mtime(old)
+    Entry {
+        next: 0, kind: unix_kind(std.sys.stat_mode(old).to_u32())
+        mounted: std.sys.stat_dev(old) != device
+        volume: std.sys.stat_dev(old), file_id: std.sys.stat_ino(old), names: std.sys.stat_nlink(old).to_u32()
+        bytes: std.num.max(std.sys.stat_blocks(old), 0i64).to_u64() * 512
+        changed: unix_time(written.sec), changed_nanos: written.nsec.to_u32()
+    }
+}

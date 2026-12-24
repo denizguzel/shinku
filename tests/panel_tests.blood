@@ -1,0 +1,119 @@
+/// The panel: the space bar, the search and view switches, the category rows and how folders are named.
+namespace shinku
+
+priv fn press(mut scene: ui.Scene<Msg>, mut sh: ui.Window, mut a: App, x: f32, y: f32) {
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x, y }, draw, test_action)
+    scene.input_with(mut a, .Up { x, y }, draw, test_action)
+}
+
+test "the space bar splits the volume into kept and red" {
+    let a = App.new("/x", Disk.new("/x", 0))
+    a.context.whole = true
+    a.context.volume = Space { total: 100, free: 75 }
+    for (shown, reading, whole, used, kept, red) in [
+        (10.0f64, false, true, 20.0f64, 15.0f32, 10.0f32)
+        (400.0f64, false, true, 800.0f64, 0.0f32, 25.0f32)
+        (10.0f64, true, true, 20.0f64, 10.0f32, 10.0f32)
+        (10.0f64, true, false, 20.0f64, 50.0f32, 50.0f32)
+    ] {
+        a.looks.total = shown
+        a.activity = if reading { .Scanning } else { .Idle }
+        a.context.whole = whole
+        let split = bar_widths(a, used, 100.0)
+        assert split.0 == kept && split.1 == red
+    }
+}
+
+test "the 3D switch and the search work in the smallest window" {
+    let a = with_item(.Node)
+    a.choice = .Nothing
+    a.three_d.enabled = true
+    a.resize(900.0, 640.0)
+    a.scan_merged(false)
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    press(mut scene, mut sh, mut a, 379.0, 22.0)
+    assert a.three_d.is_open()
+    for _ in 0..60u64 { let _ = a.advance(0.02) }
+    press(mut scene, mut sh, mut a, 90.0, 62.0)
+    scene.input_with(mut a, .Commit { text: "NODE" }, draw, test_action)
+    assert a.list.filters.query == "NODE" && a.three_d.layers.len() == 1
+    press(mut scene, mut sh, mut a, 323.0, 22.0)
+    assert !a.three_d.is_open() && a.map.matches_only && a.list.filters.query == "NODE"
+}
+
+test "category rows fill up gradually and settle on their share" {
+    let a = App.new("/x", Disk.new("/x", 0))
+    a.three_d.enabled = true
+    a.disk.kind_totals[Kind.Node.ix()].bytes = 400
+    a.disk.kind_totals[Kind.Rust.ix()].bytes = 100
+    assert a.advance(0.016)
+    let early = a.looks.bars[Kind.Node.ix()].share
+    assert early > 0.0 && early < 1.0
+    for _ in 0..180u64 { let _ = a.advance(0.016) }
+    assert a.looks.bars[Kind.Node.ix()].share == 1.0 && a.looks.bars[Kind.Rust.ix()].share == 0.25
+    a.disk.kind_totals[Kind.Rust.ix()].bytes = 800
+    let _ = a.advance(0.016)
+    assert a.looks.bars[Kind.Node.ix()].share > 0.5 && a.looks.bars[Kind.Rust.ix()].share < 1.0
+    for _ in 0..300u64 { let _ = a.advance(0.016) }
+    assert a.looks.bars[Kind.Node.ix()].share == 0.5 && a.looks.bars[Kind.Rust.ix()].share == 1.0
+    assert !a.advance(0.016)
+    a.act(.Scan(.Rescan))
+    assert a.looks.bars[Kind.Node.ix()].share == 0.0 && a.looks.bars[Kind.Rust.ix()].share == 0.0
+}
+
+test "the pointer ripples a category row and a click selects it" {
+    let a = with_item(.Node)
+    a.choice = .Nothing
+    a.three_d.enabled = true
+    a.resize(1440.0, 900.0)
+    a.scan_merged(false)
+    for _ in 0..200u64 { let _ = a.advance(0.016) }
+    let scene = ui.Scene.open<Msg>(2048, a.window.w, a.window.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Move { x: 1260.0, y: 370.0 }, draw, test_action)
+    let bar = a.looks.bars[Kind.Node.ix()]
+    assert bar.roughness == 1.0 && bar.contact > 0.4 && bar.contact < 0.6
+    assert a.list.filters.categories == 0 && a.looks.bars[Kind.Rust.ix()].roughness == 0.0
+    press(mut scene, mut sh, mut a, 1260.0, 370.0)
+    assert a.list.filters.selected(.Node) && a.map.matches_only && a.list.results.len() == 1
+    let moving = true
+    for _ in 0..300u64 { moving = a.advance(0.016) }
+    assert a.looks.bars[Kind.Node.ix()].roughness == 0.0 && !moving
+}
+
+/// A disk at /x holding one chain of folders, ids 1.. in order.
+priv fn chain(names: Vec<str>) -> Disk {
+    let disk = Disk.new("/x", 0)
+    let parent: u32 = 0
+    for name in names {
+        let batch = Batch.new()
+        batch.add_child(parent + 1, std.bytes.of_str(name).view_of(), true, 0, 0)
+        batch.folders.push(ListedFolder { id: parent, changed: 0, markers: 0, children: Span { end: 1 } })
+        disk.merge(move batch)
+        parent += 1
+    }
+    disk
+}
+
+test "paths are shown below the place, and the root place is not repeated" {
+    let a = App.new("~", chain(["work", "site"]))
+    assert path_text(a, 2) == "~/work/site" && path_text(a, 0) == "~"
+    a.context.place = "/"
+    assert path_text(a, 2) == "/work/site" && path_text(a, 0) == "/"
+}
+
+test "a folder is named after what owns it" {
+    let cache = chain(["editor", "Cache"])
+    assert title(cache, Item { node: 2, kind: .Node }) == "editor"
+    let deep = chain(["work", "site", "node_modules"])
+    assert title(deep, Item { node: 3, kind: .Node }) == "work/site"
+    let shallow = chain(["site", "node_modules"])
+    assert title(shallow, Item { node: 2, kind: .Node }) == "site"
+    let second = chain(["tool", "target-cross"])
+    assert title(second, Item { node: 2, kind: .Rust }) == "tool/target-cross"
+    let usual = chain(["tool", "target"])
+    assert title(usual, Item { node: 2, kind: .Rust }) == "tool"
+}

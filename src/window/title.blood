@@ -1,0 +1,29 @@
+/// On Windows the header is the title bar: `src/window/title.c` takes the caption away and asks here
+/// what is where.
+namespace shinku
+
+/// A caption button, in points.
+priv const CAP_W: f32 = 46.0
+
+priv const CAP_H: f32 = 32.0
+
+@export("shinku_title_hit")
+fn title_export(x: i32, y: i32, w: i32, top: i32, dpi: i32, control: i32) -> i32 { title_hit(x, y, w, top, dpi, control) }
+
+/// The answer to `WM_NCHITTEST` for a point of the client area. `top` is the height of the top
+/// resize border, zero when maximized. All lengths are pixels at `dpi`.
+fn title_hit(x: i32, y: i32, w: i32, top: i32, dpi: i32, control: i32) -> i32 {
+    // HTTOPLEFT, HTTOPRIGHT, HTTOP
+    if y < top { return if x < top { 13 } else if x >= w - top { 14 } else { 12 } }
+    let scale = dpi.to_f32() / 96.0
+    let px = x.to_f32() / scale
+    let py = y.to_f32() / scale
+    let width = w.to_f32() / scale
+    // HTMINBUTTON, HTMAXBUTTON (which brings the snap layouts), HTCLOSE
+    let first = width - 3.0 * CAP_W
+    if py < CAP_H && px >= first { return if px < first + CAP_W { 8 } else if px < first + 2.0 * CAP_W { 9 } else { 20 } }
+    // The row with the path, and over the panel the strip next to the buttons.
+    let bar = py < TOP_H - 48.0 && (px < width - PANEL_W || py < CAP_H)
+    // HTCAPTION or HTCLIENT
+    if bar && control == 0 { 2 } else { 1 }
+}

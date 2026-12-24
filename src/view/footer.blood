@@ -1,0 +1,92 @@
+/// The line below the map: what the colours mean and what the pointer is on, or the 3D buttons.
+namespace shinku
+
+/// The folder of a node as the user would write it.
+fn path_text(a: App, node: u32) -> str {
+    let below = a.disk.below(node)
+    if a.context.place == "/" && below != "" { below } else { "${a.context.place}$below" }
+}
+
+priv fn footer(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.row("foot", ui.Box { w: .Fixed(w), h: .Fixed(FOOT_H), gap: 10.0, align: .Center }) { mut v =>
+        if a.three_d.stance != .Flat { layer_controls(a, mut v, w) } else { status(a, mut v, w) }
+    }
+}
+
+priv fn layer_controls(a: App, mut v: ui.View<Msg>, w: f32) {
+    small_button(mut v, "replay", if a.three_d.trace == .Overview { "Trace path" } else { "Replay path" }, 86.0, 26.0, false, .ThreeD(.Replay))
+    small_button(mut v, "pause", if a.three_d.paused { "Resume" } else { "Pause" }, 64.0, 26.0, false, .ThreeD(.Pause))
+    small_button(mut v, "detail", "File detail", 80.0, 26.0, a.three_d.detail, .ThreeD(.Detail))
+    small_button(mut v, "large", "1 GB+", 56.0, 26.0, a.three_d.large, .ThreeD(.Large))
+    let node = a.pointer.over ?? a.three_d.traced()
+    let text = if node == NONE { "Drag turns it · Click looks inside" } else { "${path_text(a, node)} · ${size_text(a.disk.bytes(node))}" }
+    let short = fit(mut v, text, w - 334.0, ui.Font.sized(12.0, ui.FACE_MEDIUM), .Front)
+    say(mut v, "traced", short, 12.0, ui.FACE_MEDIUM, 0.86)
+}
+
+/// The two texts of the footer. `link` makes the left one open the unreadable folders.
+priv struct Status { left: str, right: str, link: bool = false }
+
+/// Later rules win over earlier ones.
+priv fn status_of(a: App) -> Status {
+    let left = match a.removal.mode {
+        .Off => "Red can go: your tools build or download it again."
+        .Bin => "Delete mode · What you remove goes to the ${bin_name()}"
+        .Forever => "Deletes for good · Nothing can be brought back"
+    }
+    let right = if a.reading() { "" } else { "${count_text(a.disk.files)} files in ${fixed(a.scan.took.to_f64(), 1)} s" }
+    let s = Status { left, right }
+    let unreadable = a.disk.unreadable.len()
+    if !a.reading() && unreadable > 0 {
+        let n = count_text(unreadable)
+        s.link = true
+        s.left = if std.os.target_os() == 2 { "Windows could not read all entries in $n folders. ›" }
+            else if std.os.linux() { "Could not read all entries in $n folders. ›" }
+            else { "macOS kept $n folders private. Full Disk Access shows them. ›" }
+    }
+    if a.list.filters.worktrees { s.left = "Worktrees hold source files. Look at each before it goes." }
+    else if a.map.matches_only { s.left = "Areas show only what matches" }
+    else if a.list.filters.active() { s.left = "Red is what matches, among everything else" }
+    if a.map.matches_only || a.list.filters.active() { s.link = false }
+    if a.update.problem != "" { s.left = a.update.problem.clone(); s.link = false }
+    describe_target(a, mut s)
+    s
+}
+
+/// Over the map, the footer tells about what a click would open.
+priv fn describe_target(a: App, mut s: Status) {
+    let .Some((x, y)) = a.pointer.at else { return }
+    let .Some(i) = a.target(x, y) else { return }
+    let node = a.map.cells[i].node
+    if node == REST { return }
+    s.link = false
+    s.left = path_text(a, node)
+    let size = size_text(a.disk.bytes(node))
+    s.right = if a.disk.item_at(node) is .Some(ix) { "$size ${a.disk.items[ix].kind.label()}" }
+        else if a.disk.reclaimable(node) > 0 { "${size_text(a.disk.reclaimable(node))} of $size to review" }
+        else { size }
+}
+
+priv fn status(a: App, mut v: ui.View<Msg>, w: f32) {
+    let s = status_of(a)
+    let sleeping: u64 = if a.reading() { 0 } else { a.disk.stopped_distros.len() }
+    if sleeping > 0 {
+        let name = if sleeping == 1 { a.disk.stopped_distros[0].clone() } else { "WSL" }
+        small_button(mut v, "wake", "Start $name and read its files", 230.0, 26.0, false, .Scan(.WakeWsl))
+    }
+    let room = w - v.measure_text(s.right, ui.Font.sized(12.0, ui.FACE_REGULAR)) - 25.0 - (if sleeping > 0 { 240.0 } else { 0.0 })
+    if s.link {
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ink(BONE, 0.82)), hover_color: .Some(ink(BONE, 1.0))
+            radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), bg: .Some(ink(SOLID, 1.0)), hover_bg: .Some(ink(LIFTED, 1.0))
+        })
+        let label = fit(mut v, s.left, room - 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), .Front)
+        v.button_styled("unreadable", label, style, .Scan(.Unreadable))
+    } else {
+        let face = if a.removal.mode == .Off { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }
+        let short = fit(mut v, s.left, room, ui.Font.sized(12.0, face), .Front)
+        say(mut v, "path", short, 12.0, face, 0.6 + 0.3 * a.looks.warmth)
+    }
+    v.space()
+    say(mut v, "what", s.right, 12.0, ui.FACE_MEDIUM, 0.86)
+}

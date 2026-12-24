@@ -1,0 +1,35 @@
+/// The parts of the Windows scan that are plain text and numbers, so they run everywhere.
+namespace shinku
+
+test "projects live in a chosen root only when no folder on the way belongs to Windows or a program" {
+    for root in ["C:/", "D:/code/site", "C:/Users/x/dev", "/home/x/work"] { assert windows_project_root(root) }
+    for root in [
+        "C:/Windows", "c:/WINDOWS/Temp", "C:/Program Files/tool", "C:/program files (x86)", "C:/ProgramData/x", "C:/Users/x/AppData/Local"
+        "D:/a/node_modules/b", "C:/Users/x/.vscode", "/Applications/Some.APP", "C:/x/Library", "C:/x/System/y", "C:/x/extensions"
+    ] {
+        assert !windows_project_root(root)
+    }
+    // Only whole names count.
+    assert windows_project_root("C:/WindowsApps-backup/my library/systems")
+}
+
+test "a Windows root is made absolute and written with forward slashes" {
+    assert windows_root("E:\\Code\\old\\..\\new", "C:\\Users\\x") == "E:/Code/new"
+    assert windows_root("release notes", "C:\\Work") == "C:/Work/release notes"
+    assert windows_root("E:\\", "C:\\Work") == "E:/"
+    let wide = win_wide("C:/a")
+    assert wide.len() == 5 && wide[0] == 67 && wide[1] == 58 && wide[2] == 92 && wide[3] == 97 && wide[4] == 0
+}
+
+test "links and files that are only in the cloud are skipped" {
+    for attrs in [0x400u32, 0x1000, 0x40000, 0x400000, 0x410, 0x420] { assert win_skip(attrs) }
+    for attrs in [0u32, 0x10, 0x20, 0x80, 0x200, 0x800] { assert !win_skip(attrs) }
+}
+
+test "a file time counts seconds from 1970 and never goes below zero" {
+    // 116444736000000000 ticks is 1970-01-01.
+    assert win_time(0x019D_B1DE, 0xD53E_8000) == 0
+    assert win_time(0x019D_B1DE, 0xD5D7_1680) == 1
+    assert win_time(0, 0) == 0
+    assert win_time(0xFFFF_FFFF, 0xFFFF_FFFF) == 0xFFFF_FFFF
+}

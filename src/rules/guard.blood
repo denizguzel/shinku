@@ -1,0 +1,137 @@
+/// The places that Shinku never removes, whatever a rule, a click or a scan says. When a path is in
+/// doubt, the answer is no. The button asks here, and so does the worker right before it acts.
+/// src/system/remove.c has a check of its own for Windows that does not rely on names.
+namespace shinku
+
+/// Top folders that belong to the system, on any drive.
+priv const WINDOWS_TOPS: [str; 11] = ["programdata", "system volume information", "recovery", "boot", "efi", "perflogs", "documents and settings", "msocache", "config.msi", "recycler", "onedrivetemp"]
+
+priv const UNIX_TOPS: [str; 29] = ["bin", "boot", "dev", "efi", "etc", "lib", "lib32", "lib64", "libx32", "lost+found", "nix", "opt", "proc", "run", "sbin", "snap", "sys", "usr", "var", "applications", "library", "network", "private", "system", "cores", "mnt", "media", "volumes", "init"]
+
+/// Folders in a home that hold the data of many apps, below it.
+priv const SHARED: [str; 24] = [
+    "appdata/local", "appdata/locallow", "appdata/roaming", "appdata/local/temp", "appdata/local/packages", "appdata/local/programs"
+    "appdata/local/microsoft", "appdata/local/microsoft/windows", "appdata/local/google", "appdata/roaming/microsoft", "appdata/roaming/microsoft/windows"
+    "library/caches", "library/application support", "library/preferences", "library/containers", "library/group containers", "library/logs", "library/developer"
+    ".local/share", ".local/state", ".local/bin", ".local/lib", ".var/app", "snap/bin"
+]
+
+/// Keys, passwords, mail and history. Neither the folder nor anything in it goes.
+priv const SECRET: [str; 13] = [".ssh", ".gnupg", ".git", ".hg", ".svn", ".aws", ".kube", ".password-store", "keychains", "keyrings", "mobile documents", "cloudstorage", "credentials"]
+
+priv const KEEP_SYSTEM: str = "Shinku leaves system folders alone."
+
+priv const KEEP_TOP: str = "Shinku leaves top folders and personal folders alone."
+
+priv const KEEP_UNSURE: str = "Shinku cannot be sure which folder this is."
+
+/// Why the folder at `path` must stay, or nothing. `home` is the user's folder and `own` the program.
+/// `system` is what `target_os` says: 1 for macOS, 2 for Windows, others for Linux.
+fn guard(path: str, home: str, own: str, system: u64) -> str {
+    let full = plain(path, system)
+    if full == "" { return KEEP_UNSURE }
+    for keep in [home.clone(), own.clone()] {
+        let k = plain(keep, system)
+        // The folder is this one, or this one is in it.
+        if k != "" && (k == full || k.starts_with("$full/")) { return KEEP_TOP }
+    }
+    let h = plain(home, system)
+    if h != "" && full.starts_with("$h/") {
+        let below = full[h.len() + 1..full.len()].clone()
+        if !below.contains("/") || common(below) { return KEEP_TOP }
+    }
+    let parts = pieces(full)
+    for p in parts { for name in SECRET { if p == name { return "Shinku leaves keys, passwords and repositories alone." } } }
+    if system == 2 { windows_place(parts, 1) } else { unix_place(parts, 0) }
+}
+
+/// `guard` for this system, and for a folder in a WSL distribution that Windows shows.
+fn keep_reason(path: str, identity: FolderId, forever: bool, home: str, own: str) -> str {
+    if wsl_place(std.text.replace(path, "\\", "/")) is .Some(at) {
+        let kept = guard(at.1, "", "", 0)
+        return if kept != "" { kept } else if !forever { WSL_NO_BIN } else if identity.ino == 0 { KEEP_UNSURE } else { "" }
+    }
+    let kept = guard(path, home, own, std.os.target_os().to_u64())
+    // Drives in the network have no file ids to recognize the folder by.
+    if kept == "" && std.os.target_os() == 2 && identity.ino == 0 { KEEP_UNSURE } else { kept }
+}
+
+/// The path in lower case with slashes, or nothing when it is not a clear, full path. Names are
+/// compared without case everywhere: that can only protect more.
+priv fn plain(path: str, system: u64) -> str {
+    let p = std.text.ascii_lower_str(if system == 2 { std.text.replace(path, "\\", "/") } else { path.clone() })
+    if system == 1 && p.starts_with("/system/volumes/data/") { p = p["/system/volumes/data".len()..p.len()].clone() }
+    if system == 2 {
+        // A drive. Network places and distributions have no Recycle Bin and no file ids.
+        if p.len() < 4 || p.byte(0) < 'a' || p.byte(0) > 'z' || p.byte(1) != ':' || p.byte(2) != '/' { return "" }
+    } else if !p.starts_with("/") || p.len() < 2 { return "" }
+    // It stands for bytes that Shinku could not read.
+    if p.contains("�") { return "" }
+    for i in 0..p.len() { if p.byte(i) < 32 || p.byte(i) == 127 { return "" } }
+    let rest = p[(if system == 2 { 3u64 } else { 1u64 })..p.len()].clone()
+    for part in rest.split("/") {
+        if part == "" || part == "." || part == ".." { return "" }
+        // Windows drops dots and spaces at the end, and reads a colon as a stream.
+        if system == 2 && (part.ends_with(".") || part.ends_with(" ") || part.contains(":") || part.contains("*") || part.contains("?")) { return "" }
+    }
+    p
+}
+
+priv fn pieces(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") { if part != "" { out.push(part.clone()) } }
+    out
+}
+
+priv fn common(below: str) -> bool {
+    for s in SHARED { if below == s { return true } }
+    false
+}
+
+/// Also $Recycle.Bin, $WinREAgent, Windows.old, and short names such as PROGRA~1.
+priv fn of_windows(top: str) -> bool {
+    if top == "windows" || top.starts_with("windows.") || top.starts_with("$$") || top.starts_with("program files") || top.contains("~") { return true }
+    for name in WINDOWS_TOPS { if top == name { return true } }
+    false
+}
+
+/// `at` is where the folders start in `parts`, after the drive.
+priv fn windows_place(parts: Vec<str>, at: u64) -> str {
+    if parts.len() < at + 1 { return KEEP_TOP }
+    let top = parts[at].clone()
+    if of_windows(top) { return KEEP_SYSTEM }
+    if top == "users" { return in_homes(parts, at + 1) }
+    if parts.len() < at + 2 { KEEP_TOP } else { "" }
+}
+
+/// `at` is where the names of the users start in `parts`.
+priv fn in_homes(parts: Vec<str>, at: u64) -> str {
+    // The home and each folder right in it stay.
+    if parts.len() < at + 3 { return KEEP_TOP }
+    let below = parts[at + 1].clone()
+    for i in at + 2..parts.len() { below = "$below/${parts[i]}" }
+    if common(below) { KEEP_TOP } else { "" }
+}
+
+priv fn unix_place(parts: Vec<str>, at: u64) -> str {
+    if parts.len() < at + 1 { return KEEP_TOP }
+    let top = parts[at].clone()
+    let next = if parts.len() > at + 1 { parts[at + 1].clone() } else { "" }
+    if top == "home" || top == "users" { return in_homes(parts, at + 1) }
+    if top == "root" { return in_homes(parts, at) }
+    // Temporary files, which are below system folders.
+    if top == "tmp" { return if parts.len() < at + 2 { KEEP_SYSTEM } else { "" } }
+    if top == "var" && next == "tmp" { return if parts.len() < at + 3 { KEEP_SYSTEM } else { "" } }
+    if top == "private" && (next == "tmp" || next == "var") { return unix_place(parts, at + 1) }
+    // macOS: folders/xx/user/T/item
+    if top == "var" && next == "folders" { return if parts.len() < at + 6 { KEEP_SYSTEM } else { "" } }
+    // Other disks can hold a system too, so the same names count there.
+    if top == "mnt" && next.len() == 1 { return windows_place(parts, at + 2) }
+    if top == "mnt" || top == "volumes" { return unix_place(parts, at + 2) }
+    if top == "media" { return unix_place(parts, at + 3) }
+    if top == "run" && next == "media" { return unix_place(parts, at + 4) }
+    // A disk of a Windows PC can be mounted anywhere.
+    if of_windows(top) { return KEEP_SYSTEM }
+    for name in UNIX_TOPS { if top == name { return KEEP_SYSTEM } }
+    if parts.len() < at + 2 { KEEP_TOP } else { "" }
+}

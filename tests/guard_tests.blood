@@ -1,0 +1,179 @@
+/// The places that must never go. A change that makes one of the first lists pass is a bug.
+namespace shinku
+
+priv const MAC: u64 = 1
+priv const WIN: u64 = 2
+priv const LINUX: u64 = 0
+
+/// Paths of the list that Shinku would remove, in this or another case.
+priv fn open_ones(paths: Vec<str>, home: str, system: u64) -> str {
+    let out = ""
+    for p in paths {
+        if guard(p, home, "", system) == "" || guard(std.text.ascii_upper_str(p), home, "", system) == "" { out = "$out [$p]" }
+    }
+    out
+}
+
+/// Paths of the list that Shinku would keep.
+priv fn kept_ones(paths: Vec<str>, home: str, system: u64) -> str {
+    let out = ""
+    for p in paths { if guard(p, home, "", system) != "" { out = "$out [$p]" } }
+    out
+}
+
+test "roots, drives and system folders of Windows stay" {
+    assert open_ones([
+        "", "C:", "C:/", "C:\\", "c:/", "D:/", "/", "//", "C:/Windows", "C:\\Windows", "C:/Windows/System32", "C:/Windows/SoftwareDistribution/Download"
+        "C:/Windows/Temp/x", "C:/Windows/Minidump", "C:/Windows.old", "C:/Windows.old/Users/x/node_modules", "C:/$$windows.~bt", "C:/$$Recycle.Bin/S-1-5/x"
+        "C:/Program Files", "C:/Program Files/nodejs/node_modules", "C:/Program Files (x86)/Steam/steamapps", "C:/PROGRA~1/app/cache", "C:/ProgramData"
+        "C:/ProgramData/Package Cache", "C:/System Volume Information/x", "C:/Recovery/x", "C:/Boot/x", "C:/EFI/x", "C:/Documents and Settings/x/y/z"
+        "C:/Users", "C:/Users/x", "C:/Users/Public", "C:/Users/x/Documents", "C:/Users/x/Desktop", "C:/Users/x/Downloads", "C:/Users/x/AppData"
+        "C:/Users/x/AppData/Local", "C:/Users/x/AppData/LocalLow", "C:/Users/x/AppData/Roaming", "C:/Users/x/AppData/Local/Temp", "C:/Users/x/AppData/Local/Packages"
+        "C:/Users/other/AppData/Local", "C:/Users/other/Documents", "C:/node_modules", "D:/games", "D:/Windows/System32", "D:/Program Files/app/cache"
+    ], "C:/Users/x", WIN) == ""
+}
+
+test "roots and system folders of Linux and macOS stay" {
+    let same: Vec<str> = [
+        "", "/", "//", "/bin", "/etc", "/etc/x/y/z", "/usr", "/usr/lib/node_modules", "/usr/local/lib/node_modules", "/var", "/var/log/journal", "/var/cache/apt/archives"
+        "/var/lib/docker/x", "/boot/efi/x", "/lib/modules/x", "/opt/app/cache", "/proc/1/x", "/sys/x/y", "/dev/shm/x", "/run/user/1000/x", "/snap/x/y", "/nix/store/x"
+        "/tmp", "/var/tmp", "/root", "/root/.cache", "/home", "/mnt", "/media", "/node_modules", "/lost+found/x"
+        "/mnt/c", "/mnt/c/Windows", "/mnt/c/Windows/Temp/x", "/mnt/c/Program Files/x/y", "/mnt/c/Users", "/mnt/c/Users/x/AppData/Local", "/mnt/disk", "/mnt/disk/usr/lib/x"
+        "/mnt/disk/Windows/Temp/x", "/media/x/disk/Program Files/x/y", "/mnt/disk/home/x", "/media/x/disk", "/media/x/disk/etc/y", "/run/media/x/disk", "/run/media/x/disk/node_modules"
+    ]
+    assert open_ones(same, "/home/x", LINUX) == ""
+    assert open_ones(same, "/Users/x", MAC) == ""
+    assert open_ones(["/home/x", "/home/x/Documents", "/home/x/.cache", "/home/x/.config", "/home/x/.local/share", "/home/x/.local/bin", "/home/other", "/home/other/.cache", "/home/x/.var/app"], "/home/x", LINUX) == ""
+    assert open_ones([
+        "/System", "/System/Library/Caches", "/System/Volumes/Data", "/System/Volumes/Data/Users", "/System/Volumes/Data/Users/x", "/System/Volumes/Data/Library/Caches", "/Library/Caches/x"
+        "/Applications", "/Applications/App.app/Contents", "/Users", "/Users/x", "/Users/x/Library", "/Users/x/Library/Caches", "/Users/x/Library/Application Support"
+        "/Users/x/Library/Containers", "/Users/x/Library/Developer", "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/x", "/Users/x/Library/Keychains/x", "/Volumes", "/Volumes/Disk"
+        "/Volumes/Disk/System/x", "/private", "/private/var/db/x", "/private/tmp", "/private/var/folders/ab/cd/T"
+    ], "/Users/x", MAC) == ""
+}
+
+test "unclear paths stay" {
+    assert open_ones([
+        "relative/path/x", "./a/b/c", "C:relative/a/b", "C:/Users/x/a/../../../Windows", "C:/Users/x/a/./b", "C:/Users/x/a//b", "C:/Users/x/a/b/", "C:/Users/x/a/b."
+        "C:/Users/x/a/b ", "C:/Users/x/a/b:stream", "C:/Users/x/a/*", "C:/Users/x/a/�", "//server/share/a/b/c", "//wsl.localhost/Ubuntu/home/x/a/b", "\\\\?\\C:\\Users\\x\\a\\b", "C:/Users/x/a/b\n"
+    ], "C:/Users/x", WIN) == ""
+    for system in [LINUX, MAC] {
+        assert open_ones(["home/x/a/b", "~/a/b", "/home/x/a/../..", "/home/x/a/../../../etc", "/home/x/a/.", "/home/x//a/b", "/home/x/a/b/", "/home/x/a/�", "/home/x/a/b\n", "C:/a/b/c"], "/home/x", system) == ""
+    }
+}
+
+test "a home in an unusual place, the program and their parents stay" {
+    assert open_ones(["/data", "/data/people", "/data/people/x", "/data/people/x/node_modules", "/data/people/x/.local/share"], "/data/people/x", LINUX) == ""
+    assert open_ones(["D:/People", "D:/People/x", "D:/People/x/Documents", "D:/People/x/AppData/Local"], "D:\\People\\x", WIN) == ""
+    assert guard("/home/x/apps/shinku", "/home/x", "/home/x/apps/shinku/bin/shinku", LINUX) != ""
+    assert guard("C:/tools/apps", "C:/Users/x", "C:\\Tools\\Apps\\Shinku.exe", WIN) != ""
+    // A name that only starts the same way is another folder.
+    assert guard("C:/tools/app", "C:/Users/x", "C:\\Tools\\Apps\\Shinku.exe", WIN) == ""
+}
+
+test "keys, passwords and repositories stay, with all that is in them" {
+    assert open_ones(["/home/x/.ssh/keys", "/home/x/work/.git", "/home/x/work/.git/objects", "/home/x/a/.gnupg/x", "/home/x/.local/share/keyrings/x"], "/home/x", LINUX) == ""
+    assert open_ones(["C:/Users/x/.ssh/keys", "C:/dev/work/.git/objects", "C:/Users/x/AppData/Roaming/Microsoft/Credentials/x"], "C:/Users/x", WIN) == ""
+}
+
+test "what the user came for still goes" {
+    assert kept_ones([
+        "C:/dev/shop/node_modules", "C:/Users/x/dev/node_modules", "C:/Users/x/AppData/Local/npm-cache", "C:/Users/x/AppData/Local/Temp/build", "C:\\Users\\x\\.gradle\\caches"
+        "C:/Users/x/AppData/Local/Google/Chrome/User Data/Default/Cache", "D:/games/app/shadercache", "C:/Users/x/Documents/shop/node_modules", "C:/Users/x/dev/Önbellek"
+    ], "C:/Users/x", WIN) == ""
+    assert kept_ones([
+        "/home/x/dev/node_modules", "/home/x/.cache/pip", "/home/x/.npm/_cacache", "/root/.cache/pip", "/tmp/build", "/var/tmp/build", "/data/shop/node_modules"
+        "/mnt/c/dev/shop/node_modules", "/mnt/disk/shop/node_modules", "/media/x/disk/shop/node_modules", "/run/media/x/disk/shop/node_modules"
+    ], "/home/x", LINUX) == ""
+    assert kept_ones([
+        "/Users/x/dev/node_modules", "/System/Volumes/Data/Users/x/dev/node_modules", "/Users/x/Library/Caches/pip", "/Users/x/Library/Developer/Xcode/DerivedData"
+        "/private/tmp/build", "/private/var/folders/ab/cd/T/build", "/Volumes/Disk/shop/node_modules"
+    ], "/Users/x", MAC) == ""
+}
+
+test "no rule in the table gets past the guard into a system folder" {
+    let open = ""
+    for line in KNOWN.lines() {
+        if line.trim() == "" || line.starts_with("#") { continue }
+        let path = line.split("|")[0].trim().clone()
+        if !path.starts_with("/") || path.starts_with("/var/tmp/") || path.starts_with("/tmp/") || path.starts_with("/private/tmp/") { continue }
+        let name = std.text.replace(path, "*", "x")
+        let unix = name.starts_with("/var/") || name.starts_with("/usr/") || name.starts_with("/library/")
+        for (full, home, system) in [("C:$name", "C:/Users/x", WIN), (name.clone(), "/home/x", LINUX), ("/mnt/disk$name", "/home/x", LINUX), (name.clone(), "/Users/x", MAC)] {
+            if unix && system == WIN { continue }
+            if guard(full, home, "", system) == "" { open = "$open [$full $system]" }
+        }
+    }
+    assert open == ""
+}
+
+test "folders in WSL follow the rules of Linux, and only go for good" {
+    let id = FolderId { device: 1, ino: 2 }
+    for place in ["", "/", "/etc", "/usr/lib/x", "/home", "/home/x", "/home/x/.cache", "/home/x/.ssh/x", "/mnt/c/Windows/Temp/x", "/home/x/a/../../../etc"] {
+        assert keep_reason("//wsl.localhost/Ubuntu$place", id, true, "C:/Users/x", "") != ""
+    }
+    let cache = "//wsl.localhost/Ubuntu/home/x/.npm/_cacache"
+    assert keep_reason(cache, id, true, "C:/Users/x", "") == ""
+    assert keep_reason(cache, id, false, "C:/Users/x", "") == WSL_NO_BIN
+    assert keep_reason(cache, FolderId {}, true, "C:/Users/x", "") != ""
+}
+
+test "the Linux part deletes only the folder that was scanned" {
+    provide { std.sys.Host, std.os.Libc, Folder, Remover, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("shinku")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/it's a \"cache\" & more/.next/file")?
+        let d = read_disk(root)
+        let (path, identity) = (d.path(d.items[0].node), d.items[0].identity)
+        assert answer_request([""], "/home/x") != "" && answer_request(["--remove", path.clone()], "/home/x") != ""
+        assert answer_request(["--remove", path.clone(), "x", "1", "1", "1"], "/home/x") != ""
+        assert answer_request(wsl_request(path, FolderId { ino: identity.ino + 1, ..identity }), "/home/x") != ""
+        assert answer_request(wsl_request(path, identity), "") != ""
+        assert answer_request(wsl_request(path, identity), "$path/home") != ""
+        assert std.sys.Fs.exists("$path/file") ?? false
+        assert answer_request(wsl_request(path, identity), "/home/x") == ""
+        assert !(std.sys.Fs.exists(path) ?? true) && (std.sys.Fs.exists(root) ?? false)
+    }
+}
+
+test "the window and the worker both ask the guard" {
+    provide { std.sys.Host, std.os.Libc, Folder, Remover, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("shinku")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        put("$root/.next/file")?
+        let a = App.new(root.clone(), read_disk(root))
+        a.removal.mode = .Forever
+        let node = a.disk.items[0].node
+        let (path, identity) = (a.disk.path(node), a.disk.items[0].identity)
+        assert a.can_remove(node)
+        // The folder is now the home itself, then one that the home is in, then the program's.
+        for home in [path.clone(), "$path/me", root.clone()] {
+            a.removal.home = home.clone()
+            a.choice = .Folder(node)
+            assert !a.can_remove(node) && a.kept(node) != ""
+            a.act(.Removal(.Remove))
+            a.act(.Removal(.Remove))
+            assert a.outbox.jobs.is_empty() && !confirmation_pending(a)
+            for forever in [false, true] { assert remove_folder(path, identity, forever, home, "") != "" }
+        }
+        a.removal.home = "/home/x"
+        a.removal.own = "$path/shinku"
+        assert !a.can_remove(node)
+        for forever in [false, true] {
+            assert remove_folder(path, identity, forever, "", "") != ""
+            assert remove_folder(path, FolderId {}, forever, "/home/x", "") != ""
+            assert remove_folder("$path/", identity, forever, "/home/x", "") != ""
+            assert remove_folder("$path/../.next", identity, forever, "/home/x", "") != ""
+        }
+        // Through a link, the same folder has another name.
+        assert run_tool("ln", ["-s", root.clone(), "$root/way"]) == ""
+        let around = "$root/way/.next"
+        assert same_folder(around, identity) && remove_folder(around, identity, true, "/home/x", "") != ""
+        assert odd_place(path, FolderId { device: identity.device + 1, ..identity }) != ""
+        assert std.sys.Fs.exists("$path/file") ?? false
+        assert remove_folder(path, identity, true, "/home/x", "") == ""
+        assert !(std.sys.Fs.exists(path) ?? true) && (std.sys.Fs.exists(root) ?? false)
+    }
+}

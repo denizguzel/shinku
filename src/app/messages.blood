@@ -1,0 +1,91 @@
+/// What passes between the window, the app and the workers that act for it, grouped by area.
+namespace shinku
+
+@derive(Copy, Eq) pub enum MapMsg {
+    Go(u32)
+    /// Goes to the folder around the picked one.
+    Locate
+    Hover { x: f32, y: f32 }
+    Leave
+    Press { x: f32, y: f32 }
+    Release { x: f32, y: f32 }
+}
+
+@derive(Copy, Eq) pub enum SelectMsg { Pick(u32), Toggle(u32), Review, Clear }
+
+@derive(Eq) pub enum ListMsg {
+    Worktrees(bool), CheckWorktree(bool)
+    Search(str), Size(u64), Age(u64), Category(Kind), AppGroup(str), Reset, MatchesOnly(bool), Sort, Page(bool)
+    /// The pointer moves over the row of a category, at a fraction of its width.
+    TouchCategory { kind: Kind, x: f32 }
+}
+
+@derive(Copy, Eq) pub enum RemovalMsg {
+    /// A request to remove the picked folder, or the reviewed selection.
+    Remove, RemoveSelected
+    /// Opens or closes the page about delete mode.
+    ModePage
+    AskForever, Allow(DeleteMode)
+}
+
+@derive(Copy, Eq) pub enum ThreeDMsg { Show(bool), Replay, Pause, Detail, Large, Trace(u32), PickTraced, SwapList }
+
+/// Actions on the picked folder, or the one on the map.
+@derive(Copy, Eq) pub enum FolderMsg { Reveal, Open, CopyPath }
+
+@derive(Copy, Eq) pub enum ScanMsg { Rescan, WakeWsl, Unreadable, ShowUnreadable(u32) }
+
+@derive(Copy, Eq) pub enum UpdateMsg { Press }
+
+/// Everything the user can ask of the app.
+@derive(Eq) pub enum Msg {
+    Map(MapMsg)
+    Select(SelectMsg)
+    List(ListMsg)
+    Removal(RemovalMsg)
+    ThreeD(ThreeDMsg)
+    Folder(FolderMsg)
+    Scan(ScanMsg)
+    Update(UpdateMsg)
+    /// Escape, and the Back and Close buttons: one step out of what is open.
+    Back
+}
+
+/// What the file manager and the browser do for the window.
+pub enum DesktopJob {
+    Reveal { path: str }
+    Open { path: str }
+    Page { address: str }
+}
+
+/// Work that must not hold up the window.
+pub enum Job {
+    Scan
+    Check { node: u32, path: str, online: bool }
+    Remove { node: u32, path: str, identity: FolderId, forever: bool }
+    Desktop(DesktopJob)
+    Update { version: str }
+}
+
+/// What the updater reports.
+pub enum UpdateNews {
+    /// `here` says that this copy can replace itself.
+    Newer { version: str, here: bool }
+    Finished { problem: str }
+}
+
+/// What a worker reports back.
+pub enum Done {
+    Checked { node: u32, review: Review }
+    /// An empty problem means the folder is gone.
+    Removed { node: u32, problem: str }
+    Update(UpdateNews)
+}
+
+pub fn App.take(mut a: App, move done: Done) {
+    match move done {
+        .Checked { node, review } => a.checked(node, move review)
+        .Removed { node, problem } => a.removal_answered(node, move problem)
+        .Update(news) => a.update_news(move news)
+    }
+}

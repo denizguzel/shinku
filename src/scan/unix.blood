@@ -1,0 +1,70 @@
+/// Lists a folder on macOS and Linux, and says what each entry means to the scan.
+namespace shinku
+
+/// `SF_DATALESS` of macOS: the contents are only in the cloud, and listing would download them.
+priv const DATALESS: u32 = 0x4000_0000
+
+@derive(Copy, Eq) priv enum EntryKind { Other, File, Folder }
+
+/// What a system's listing says about one name. Links and devices are `Other`.
+@derive(Copy) priv struct Entry {
+    kind: EntryKind = .Other
+    /// The offsets in the buffer: of the record after this one, and around the name.
+    next: u64
+    name_from: u64 = 0
+    name_to: u64 = 0
+    /// The system could not tell more than the name.
+    unreadable: bool = false
+    /// Another file system starts here.
+    mounted: bool = false
+    /// The space on the disk, and whether CompactOS compressed the file, which hides that space.
+    bytes: u64 = 0
+    packed: bool = false
+    changed: u32 = 0
+    changed_nanos: u32 = 0
+    /// The flags of macOS or the attributes of Windows.
+    flags: u32 = 0
+
+    // What tells that two names share their space.
+    volume: u64 = 0
+    file_id: u64 = 0
+    names: u32 = 1
+    copy_id: u64 = 0
+    copies: u32 = 0
+}
+
+/// A cache that spans a mount or holds data which is not here is never offered.
+priv fn skip_entry(e: Entry) -> bool { e.mounted || (e.flags & DATALESS) != 0 }
+
+priv fn unix_time(seconds: i64) -> u32 { std.num.clamp(seconds, 0i64, 0xFFFF_FFFFi64).to_u32() }
+
+fn Scan.list_unix(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut out: Batch, mut me: ListedFolder, mut pending: Vec<Work>) needs { std.os.Libc, Folder } {
+    try {
+        let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if std.os.target_os() == 1 { s.list_mac(job, dir, mut buf, mut out, mut me, mut pending)? }
+        else if std.os.linux() { s.list_linux(job, dir, mut buf, mut out, mut me, mut pending)? }
+        else { me.denied = true }
+    } catch { std.os.Errno { .. } => me.denied = true }
+}
+
+fn Scan.take_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u8], mut out: Batch, mut me: ListedFolder, mut pending: Vec<Work>) needs { std.os.Libc } {
+    let mark = mark_of(name, e.kind == .File)
+    let here = e.kind == .File && (e.flags & DATALESS) == 0
+    // A cache tag counts by what is in it, not by its name.
+    if mark != CACHE_TAG || here && valid_cache_tag(dir, e.file_id) { me.markers = me.markers | mark }
+    if mark == GIT && here && linked_tree(dir) { me.markers = me.markers | LINKED }
+    if skip_entry(e) {
+        me.skipped = true
+        if e.kind == .Folder { return }
+    }
+    if e.kind == .Folder {
+        // `same_folder` compares these before it lets the folder be removed.
+        let identity = FolderId { device: e.volume, ino: e.file_id, seconds: e.changed, nanos: e.changed_nanos }
+        s.add_folder(job, name, e.changed, identity, mut out, mut pending)
+    } else {
+        // APFS takes inodes and clone numbers from one counter, so the two kinds of key cannot collide.
+        let shared: Option<u64> = if e.copies > 1 { .Some(e.copy_id) } else if e.names > 1 { .Some(e.file_id) } else { .None }
+        s.add_file(job, name, e.bytes, e.changed, shared, mut out, mut me)
+    }
+}

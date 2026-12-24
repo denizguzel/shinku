@@ -1,0 +1,94 @@
+/// The two rows above the map: name, path and modes, then search and layout.
+namespace shinku
+
+/// The height of the first row. The second one gets the rest, down to the warning band.
+priv const CRUMBS_H: f32 = TOP_H - 48.0
+
+priv fn header(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("header", ui.Box { w: .Fixed(w) }) { mut v =>
+        crumbs(a, mut v, w)
+        tools(a, mut v, w)
+    }
+}
+
+priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
+    let left: f32 = if std.os.target_os() == 1 { BUTTONS_W } else { 0.0 }
+    let short = w <= 720.0
+    let brand: f32 = if short { 104.0 } else { 150.0 }
+    let (_, mode_w) = mode_label(a, short)
+    // The path takes what the fixed parts leave.
+    let room = w - left - 80.0 - mode_w - 4.0 - (if a.update.version.is_some() { 140.0 } else { 0.0 }) - (if a.three_d.enabled { 120.0 } else { 0.0 }) - brand - 4.0 - (if a.context.dev { 44.0 } else { 0.0 })
+    v.row("crumbs", ui.Box { w: .Fixed(w), h: .Fixed(CRUMBS_H), gap: 4.0, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        wordmark(a, mut v, brand, if short { 23.0 } else { 32.0 }, if short { 7.0 } else { 1.0 })
+        if a.context.dev { dev_badge(mut v) }
+        trail(a, mut v, room)
+        if a.three_d.enabled {
+            small_button(mut v, "flat", "Flat", 52.0, 26.0, !a.three_d.is_open(), .ThreeD(.Show(false)))
+            small_button(mut v, "layers", "3D", 60.0, 26.0, a.three_d.is_open(), .ThreeD(.Show(true)))
+        }
+        if a.update.version is .Some(version) { update_button(a, mut v, version) }
+        mode_button(a, mut v, short)
+        if a.idle() { small_button(mut v, "scan", "Rescan", 72.0, 26.0, false, .Scan(.Rescan)) }
+    }
+}
+
+priv fn wordmark(a: App, mut v: ui.View<Msg>, w: f32, size: f32, text_y: f32) {
+    v.stack("wordmark", ui.Box { w: .Fixed(w), h: .Fixed(44.0) }) { mut v =>
+        let top = 22.0 - size / 2.0
+        let x: f32 = 0.0
+        if a.three_d.enabled {
+            let _ = v.paint_rect(drop_mark(ui.Rect.new(-3.0, top, 0.94 * size, size), 1.0, 0.0))
+            x = size
+        } else if std.os.target_os() != 1 {
+            flat_drop(mut v, -3.0, top, size, 1.0)
+            x = size
+        }
+        let _ = v.paint_text("Shinku", ui.PaintText { at: ui.Rect.new(x, text_y, w - size, size + 10.0), color: ink(BONE, 1.0), font: ui.Font.sized(size, SERIF) })
+    }
+}
+
+priv fn dev_badge(mut v: ui.View<Msg>) {
+    v.stack("dev", ui.Box.fixed(40.0, 19.0)) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 36.0, 19.0), radius: 5.0, fill: ink(0xd9b15c, 1.0) })
+        let _ = v.paint_text("DEV", ui.PaintText { at: ui.Rect.new(0.0, 2.0, 36.0, 15.0), color: ink(BG, 1.0), font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center) })
+    }
+}
+
+priv fn update_button(a: App, mut v: ui.View<Msg>, version: str) {
+    let label = match a.update.stage {
+        .Offer => "Update to $version"
+        .Loading => "Updating…"
+        .Ready | .Restarting => "Restart to update"
+        .Page => "Get $version"
+    }
+    small_button(mut v, "update", label, 136.0, 26.0, a.update.stage != .Loading, .Update(.Press))
+}
+
+/// Search and layout, or the progress of the scan.
+priv fn tools(a: App, mut v: ui.View<Msg>, w: f32) {
+    let bottom = 8.0 - BAND_H
+    v.row("tools", ui.Box { w: .Fixed(w), h: .Fixed(48.0 - BAND_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom } }) { mut v =>
+        if a.reading() {
+            say(mut v, "progress", "Scanning folders…    ${fixed(a.scan.took.to_f64(), 1)} s", 13.0, ui.FACE_MEDIUM, 0.68)
+            return
+        }
+        search_field(a, mut v, w)
+        if a.list.filters.active() || a.map.matches_only { small_button(mut v, "reset", "Reset", 58.0, 30.0, false, .List(.Reset)) }
+        v.space()
+        v.row("layout", tray(mut v, 190.0, 8.0)) { mut v =>
+            small_button(mut v, "All files", "All files", 80.0, 26.0, !a.map.matches_only, .List(.MatchesOnly(false)))
+            small_button(mut v, "Matches only", "Matches only", 104.0, 26.0, a.map.matches_only, .List(.MatchesOnly(true)))
+        }
+    }
+}
+
+priv fn search_field(a: App, mut v: ui.View<Msg>, w: f32) {
+    let empty = a.list.filters.query == ""
+    let hint = if a.list.filters.worktrees { "Search worktrees" } else if w < 600.0 { "Search folders and types" } else { "Search folders and categories" }
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink(BONE, if empty { 0.64 } else { 1.0 }))
+        bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(if empty { 0x392c2e } else { 0x98515a }, 1.0))
+        radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), caret_ink: .Some(ink(0xff988a, 1.0))
+    })
+    v.field("query", hint, a.list.filters.query, ui.FieldSpec { w: .Fixed(std.num.min(w - 287.0, 372.0)), h: .Fixed(32.0), style }) { move text => .List(.Search(move text)) }
+}

@@ -1,0 +1,153 @@
+/// Real folders read by the real scan, and the guards around what comes after it.
+namespace shinku
+
+test "linked space counts once, links are not followed and nested caches are one item" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-totals")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        put("$root/web/index.ts")?
+        put("$root/web/node_modules/left/main.js")?
+        put("$root/web/node_modules/left/node_modules/right/main.js")?
+        put("$root/removed-project/node_modules/stray/main.js")?
+        put("$root/media/target/clip.mov")?
+        for manifest in ["web/package.json", "web/node_modules/left/package.json", "removed-project/node_modules/stray/package.json"] {
+            std.sys.write_text("$root/$manifest", "{}")?
+        }
+        std.sys.Fs.make_dir_all("$root/removed-project/node_modules/stray/node_modules/empty")?
+        assert run_tool("ln", ["$root/media/target/clip.mov", "$root/media/again.mov"]) == ""
+        if std.os.target_os() == 1 {
+            assert run_tool("cp", ["-c", "$root/media/target/clip.mov", "$root/media/clone.mov"]) == ""
+        } else {
+            assert run_tool("ln", ["-s", "$root/media", "$root/media/cycle"]) == ""
+        }
+        let d = read_disk(root)
+        assert d.files == 10 && d.unreadable.is_empty()
+        assert d.bytes(0) >= 5 * FILE && d.bytes(0) < 6 * FILE
+        assert d.items.len() == 1
+        let only = d.items[0]
+        let size = d.bytes(only.node)
+        assert d.below(only.node) == "/web/node_modules" && title(d, only) == "web"
+        assert size >= 2 * FILE && d.reclaimable(0) == size
+        assert d.kind_totals[Kind.Node.ix()].count == 1 && only.age_days(seconds_now()) == 0
+
+        // Too new for the age filter, so it is not counted at all; the wrong category keeps the total.
+        d.measure(Filters { age: 1 }, 0)
+        assert d.reclaimable(0) == 0 && d.kind_totals[Kind.Node.ix()].bytes == 0
+        d.measure(Filters { categories: Kind.Rust.bit() }, 0)
+        assert d.reclaimable(0) == 0 && d.kind_totals[Kind.Node.ix()].bytes == size
+        let total = d.bytes(0)
+        d.remove(only.node)
+        d.measure(Filters {}, 0)
+        assert d.bytes(0) == total - size && d.reclaimable(0) == 0 && d.kind_totals[Kind.Node.ix()].count == 0
+    }
+}
+
+test "a checkout anywhere inside a cache protects it" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-checkouts")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        put("$root/.next/vendor/clone/source")?
+        assert run_tool("git", ["-C", "$root/.next/vendor/clone", "init", "-q"]) == ""
+        assert run_tool("git", ["init", "-q", "--bare", "$root/.turbo/mirror.git"]) == ""
+        std.sys.Fs.make_dir_all("$root/.parcel-cache/deep/.GiT")?
+        std.sys.write_text("$root/.parcel-cache/deep/.GiT/config", "x")?
+        std.sys.Fs.make_dir_all("$root/.svelte-kit/pkg")?
+        std.sys.write_text("$root/.svelte-kit/pkg/.git", "x")?
+        // A file called HEAD alone does not make a repository.
+        put("$root/.nuxt/file")?
+        std.sys.write_text("$root/.nuxt/HEAD", "x")?
+        let d = read_disk(root)
+        assert d.items.len() == 1 && d.worktrees.is_empty()
+        assert d.below(d.items[0].node) == "/.nuxt"
+        let app = App.new(root.clone(), move d)
+        app.removal.mode = .Bin
+        assert app.can_remove(app.disk.items[0].node)
+    }
+}
+
+test "a cache with a folder that cannot be opened is held back until it can" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-denied")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        put("$root/.next/open")?
+        put("$root/.next/sub/closed/data")?
+        put("$root/.nuxt/open")?
+        assert run_tool("chmod", ["000", "$root/.next/sub/closed"]) == ""
+        let d = read_disk(root)
+        // Back first, so that the folder can be cleared away whatever the asserts say.
+        assert run_tool("chmod", ["700", "$root/.next/sub/closed"]) == ""
+        assert d.unreadable.len() == 1 && d.items.len() == 1 && d.below(d.items[0].node) == "/.nuxt"
+        let again = read_disk(root)
+        assert again.unreadable.is_empty() && again.items.len() == 2
+    }
+}
+
+test "a root that is a link is not followed, and a cancelled scan still ends" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-root")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        put("$root/real/.next/file")?
+        assert run_tool("ln", ["-s", "$root/real", "$root/door"]) == ""
+        let through = read_disk("$root/door")
+        assert through.items.is_empty() && through.unreadable.len() == 1 && through.bytes(0) == 0
+
+        let tree = Disk.new(root, 0)
+        let walker = Scan.new()
+        defer (move walker).close()
+        walker.cancel()
+        walker.run(root)
+        while walker.merge_into(mut tree, 0) {}
+        assert tree.items.is_empty() && tree.bytes(0) == 0
+    }
+}
+
+test "a path is moved to the Trash only when it cannot mean another folder" {
+    assert exact("/a") && exact("/home/x/old build")
+    for bad in ["", "/", "a/b", "./a", "~/a", "/a/�/b"] { assert !exact(bad) }
+    provide { std.sys.Host } {
+        // Only where these are refused before any program is started.
+        if std.os.target_os() != 1 && std.os.target_os() != 2 {
+            for bad in ["", "no/such/folder", "/shinku-no-such-folder/�"] {
+                assert trash_path(bad) == "This path cannot go to the Trash safely"
+            }
+        }
+    }
+}
+
+test "a file or a missing path is never the folder that was scanned" {
+    provide { std.sys.Host, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("shinku-identity")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = scratch.path()
+        put("$root/file")?
+        let st = std.sys.zero_stat()
+        assert std.os.lstat_code("$root/file", mut st) == 0
+        let claimed = FolderId { device: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+        assert !same_folder("$root/file", claimed)
+        assert !same_folder("$root/nothing", claimed)
+    }
+}
+
+test "a tool reports nothing on success and says why it failed" {
+    provide { std.sys.Host } {
+        assert run_tool("true", []) == ""
+        assert run_tool("false", []) == "false failed"
+        assert run_tool("sh", ["-c", "echo broken >&2; exit 3"]) == "broken"
+        assert run_tool("/shinku-no-such-program", []) == "/shinku-no-such-program did not start"
+    }
+}
+
+test "places under the home folder are written short" {
+    assert short_place("/home/x", "/home/x") == "~"
+    assert short_place("/home/x/code", "/home/x") == "~/code"
+    assert short_place("/home/xy", "/home/x") == "/home/xy"
+    assert short_place("/srv", "/home/x") == "/srv"
+    if std.os.target_os() != 1 {
+        assert real_root("/") == "/"
+    }
+    assert real_root("/home/x") == "/home/x"
+}

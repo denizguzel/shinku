@@ -1,0 +1,190 @@
+/// What a finished disk offers for removal, and what it holds back, on trees built by hand.
+namespace shinku
+
+/// One folder of a hand-built tree. `path` is relative to the root, which is "".
+priv struct Plant {
+    path: str
+    markers: u32 = 0
+    loose: u64 = 0
+    changed: u32 = 0
+    denied: bool = false
+}
+
+/// A merged tree. Every parent has to be listed before its folders.
+priv fn planted(root: str, now: u32, plants: Vec<Plant>) -> Disk {
+    let all = Batch.new()
+    for at in 0..plants.len() {
+        let from = all.children.len().to_u32()
+        for below in 1..plants.len() {
+            let cut = plants[below].path.split("/")
+            let above = ""
+            for part in 0..cut.len() - 1 { above = if part == 0 { cut[part].clone() } else { "$above/${cut[part]}" } }
+            if above == plants[at].path {
+                all.add_child(below.to_u32(), std.bytes.of_str(cut[cut.len() - 1]).view_of(), true, 0, plants[below].changed)
+            }
+        }
+        all.folders.push(ListedFolder { id: at.to_u32(), small_bytes: plants[at].loose, changed: plants[at].changed, markers: plants[at].markers, children: Span { start: from, end: all.children.len().to_u32() }, denied: plants[at].denied })
+    }
+    let tree = Disk.new(root, now)
+    tree.merge(move all)
+    tree
+}
+
+priv fn node_of(tree: Disk, below: str) -> u32 {
+    for i in 0..tree.nodes.len() {
+        if tree.below(i.to_u32()) == below { return i.to_u32() }
+    }
+    NONE
+}
+
+test "a finished build is offered with its size, and only the folder itself carries an item" {
+    let d = planted("/work", 0, [
+        Plant { path: "" }
+        Plant { path: "app", markers: PACKAGE }
+        Plant { path: "app/node_modules", loose: 700 }
+        Plant { path: "app/node_modules/dep", markers: PACKAGE, loose: 300 }
+        Plant { path: "app/node_modules/dep/node_modules", loose: 40 }
+    ])
+    d.finish()
+    assert found(d) == ["node_modules /app/node_modules"]
+    assert d.reclaimable(0) == 1040 && d.bytes(0) == 1040
+    let top = node_of(d, "/app/node_modules")
+    assert d.item_at(top).is_some() && d.item_at(node_of(d, "/app")).is_none() && d.item_at(0).is_none()
+}
+
+test "a checkout inside a cache keeps the whole cache" {
+    for (markers, offered) in [(0u32, 1u64), (GIT, 0), (BARE, 0), (GIT_HEAD, 1), (GIT_HEAD | GIT_REFS, 1)] {
+        let d = planted("/work", 0, [
+            Plant { path: "" }
+            Plant { path: ".next", loose: 10 }
+            Plant { path: ".next/a", loose: 10 }
+            Plant { path: ".next/a/deep", markers: markers, loose: 10 }
+        ])
+        d.finish()
+        assert d.items.len() == offered
+        assert d.reclaimable(0) == offered * 30
+    }
+}
+
+test "a checkout is work, even when it is named like a build" {
+    for name in ["node_modules", "target", ".next", "__pycache__"] {
+        for markers in [GIT, BARE] {
+            let d = planted("/work", 0, [
+                Plant { path: "", markers: PACKAGE | CARGO }
+                Plant { path: name.clone(), markers: markers, loose: 50 }
+            ])
+            d.finish()
+            assert d.items.is_empty() && d.reclaimable(0) == 0
+        }
+    }
+}
+
+test "a dependency folder of an installed program is not offered" {
+    for owner in [".vscode", "Tool.app", "extensions", "Library", "node_modules"] {
+        let d = planted("/work", 0, [
+            Plant { path: "" }
+            Plant { path: owner.clone() }
+            Plant { path: "$owner/inner", markers: PACKAGE }
+            Plant { path: "$owner/inner/node_modules", loose: 9 }
+        ])
+        d.finish()
+        assert d.items.is_empty()
+    }
+    // A checkout inside such a place is somebody's project again.
+    let d = planted("/work", 0, [
+        Plant { path: "" }
+        Plant { path: ".agents" }
+        Plant { path: ".agents/copy", markers: GIT | PACKAGE }
+        Plant { path: ".agents/copy/node_modules", loose: 9 }
+    ])
+    d.finish()
+    assert found(d) == ["node_modules /.agents/copy/node_modules"]
+}
+
+test "temporary files have to lie still for a whole week" {
+    let day: u32 = 86400
+    for (age, offered) in [(0u32, 0u64), (6, 0), (7, 1), (40, 1)] {
+        let changed = (100 - age) * day
+        let d = planted("/tmp", 100 * day, [
+            Plant { path: "" }
+            Plant { path: "work", loose: 25, changed: changed }
+        ])
+        assert d.reclaimable(0) == 0
+        d.finish()
+        assert d.items.len() == offered && d.reclaimable(0) == offered * 25
+    }
+    // One fresh file deep inside keeps all of it.
+    let d = planted("/tmp", 100 * day, [
+        Plant { path: "" }
+        Plant { path: "work", changed: 10 * day }
+        Plant { path: "work/sub", loose: 25, changed: 99 * day }
+    ])
+    d.finish()
+    assert d.items.is_empty()
+}
+
+test "a build folder that could not be read completely is not offered" {
+    let d = planted("/work", 0, [
+        Plant { path: "" }
+        Plant { path: "a", markers: PACKAGE }
+        Plant { path: "a/node_modules", loose: 5 }
+        Plant { path: "a/node_modules/locked", denied: true }
+        Plant { path: "b", markers: PACKAGE }
+        Plant { path: "b/node_modules", loose: 7 }
+    ])
+    d.finish()
+    assert found(d) == ["node_modules /b/node_modules"]
+    assert d.reclaimable(0) == 7 && d.unreadable.len() == 1
+    assert d.nodes[node_of(d, "/a").to_u64()].incomplete && !d.nodes[node_of(d, "/b").to_u64()].incomplete
+}
+
+test "a cache that holds Cargo work is split, so that only the build output goes" {
+    let built = CACHE_TAG | RUSTC_INFO
+    let d = planted("/home/x/.cache", 0, [
+        Plant { path: "" }
+        Plant { path: "tool", loose: 1 }
+        Plant { path: "tool/src", markers: CARGO, loose: 2 }
+        Plant { path: "tool/out", markers: built, loose: 400 }
+        Plant { path: "tool/out/nested", markers: built, loose: 30 }
+    ])
+    d.finish()
+    assert found(d) == ["Rust builds /tool/out"]
+    assert d.reclaimable(0) == 430 && d.kind_totals[Kind.Rust.ix()].bytes == 430
+}
+
+test "removing a folder takes its size off the way up and ends its item" {
+    let d = planted("/work", 0, [
+        Plant { path: "" }
+        Plant { path: "a", markers: PACKAGE, loose: 3 }
+        Plant { path: "a/node_modules", loose: 500 }
+    ])
+    d.finish()
+    let top = node_of(d, "/a/node_modules")
+    d.remove(top)
+    assert d.bytes(top) == 0 && d.bytes(0) == 3 && d.bytes(node_of(d, "/a")) == 3
+    assert d.item_at(top).is_none() && d.items[0].removed
+    d.measure(Filters {}, 0)
+    assert d.reclaimable(0) == 0 && d.kind_totals[Kind.Node.ix()].count == 0
+}
+
+test "paths come from the root down and never double a slash" {
+    let d = planted("C:/", 0, [Plant { path: "" }, Plant { path: "a" }, Plant { path: "a/b" }])
+    let deep = node_of(d, "/a/b")
+    assert d.path(0) == "C:/" && d.path(deep) == "C:/a/b" && d.name(0) == "C:/" && d.name(deep) == "b"
+    assert d.parent(deep) == node_of(d, "/a") && d.parent(0) == 0 && d.below(0) == ""
+    let e = planted("/srv/data", 0, [Plant { path: "" }, Plant { path: "a" }])
+    assert e.name(0) == "data" && e.path(1) == "/srv/data/a"
+    assert e.under(1, 0) && e.under(1, 1) && !e.under(0, 1)
+}
+
+test "unreadable folders are listed next to their neighbours" {
+    let d = planted("/x", 0, [
+        Plant { path: "" }
+        Plant { path: "z", denied: true }
+        Plant { path: "a" }
+        Plant { path: "a/y", denied: true }
+    ])
+    assert d.unreadable == [1u32, 3]
+    d.sort_unreadable()
+    assert d.unreadable == [3u32, 1]
+}

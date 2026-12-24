@@ -1,0 +1,168 @@
+/// The tree of what was read: nodes, names, the folders that can go, and the totals.
+namespace shinku
+
+/// Says that a folder is still the one that was read, before it is removed. All zero when unknown.
+@derive(Copy) pub struct FolderId {
+    device: u64 = 0
+    ino: u64 = 0
+    seconds: u32 = 0
+    nanos: u32 = 0
+}
+
+/// A folder or a large file. Node 0 is the folder that was read.
+@derive(Copy) pub struct Node {
+    /// Everything in the node, and the part of it that the current filters offer to remove.
+    bytes: u64 = 0
+    reclaimable: u64 = 0
+    parent: u32 = 0
+    first_child: u32 = NONE
+    next_sibling: u32 = NONE
+    name_at: u32 = 0
+    /// The newest change in it that counts for its age, in Unix seconds.
+    changed: u32 = 0
+    name_len: u16 = 0
+    /// What the names in it say about it, as bits of `rules/markers.blood`.
+    markers: u32 = 0
+    role: Role = .Unlisted
+    dir: bool = false
+    incomplete: bool = false
+    /// Lives in a WSL disk, so Linux naming rules apply.
+    wsl: bool = false
+}
+
+/// What the rules made of a node.
+@derive(Copy, Eq) pub enum Role {
+    /// Its parent is not listed yet.
+    Unlisted
+    /// An ordinary folder or file where projects can live, or where they cannot.
+    Projects
+    Plain
+    /// The top of a folder that can be made again, and what is below it.
+    Reclaimable
+    Within
+}
+
+fn Role.reclaimable(r: Role) -> bool { r == .Reclaimable || r == .Within }
+
+/// No rule of the table knows the folder.
+pub const NO_RULE: u32 = 0xFFFF_FFFF
+
+/// A folder that a rule knows, and what it is.
+@derive(Copy) pub struct Item {
+    identity: FolderId = FolderId {}
+    node: u32
+    kind: Kind
+    /// Unix seconds of the last change that counts for its age.
+    changed: u32 = 0
+    /// The table rule that knows the folder.
+    rule: u32 = NO_RULE
+    removed: bool = false
+    /// Passes the current filters.
+    matched: bool = false
+}
+
+@derive(Copy) pub struct Tally {
+    bytes: u64 = 0
+    count: u64 = 0
+}
+
+/// The caches of one app. An empty name means that no app could be named.
+pub struct AppTally {
+    name: str
+    tally: Tally = Tally {}
+}
+
+/// Batches and folders that wait for their parent.
+pub struct Unplaced {
+    batches: Vec<Batch> = []
+    /// Where in `batches` each folder is, by its node.
+    folders: std.Map<u32, Place>
+}
+
+pub struct Disk {
+    /// The folder that was read, and the path shown for it.
+    root: str
+    nodes: Vec<Node>
+    /// All names, one after another.
+    names: std.bytes.Bytes
+    /// What can go. Largest first once the disk is complete.
+    items: Vec<Item> = []
+    /// Node to index in `items`.
+    item_of: std.Map<u32, u32>
+    /// The nodes of linked Git worktrees, and whether they are listed instead of caches and builds.
+    worktrees: Vec<u32> = []
+    shows_worktrees: bool = false
+    unplaced: Unplaced
+    /// Cargo work found inside caches.
+    cargo_builds: Vec<Item> = []
+    /// The matching app caches by app, largest first.
+    app_totals: Vec<AppTally> = []
+    /// What matches in each category, by `Kind.ix`.
+    kind_totals: [Tally; 27]
+    /// Shared files that are counted already.
+    shared_counted: std.Set<u64>
+    files: u64 = 0
+    /// Folders that could not be read.
+    unreadable: Vec<u32> = []
+    mounts: Vec<Mount> = []
+    /// WSL distributions that are not running.
+    stopped_distros: Vec<str> = []
+    rules: Rules
+    /// The folders above the root, last first.
+    root_parents: Vec<str>
+    now: u32
+}
+
+pub fn Disk.new(root: str, now: u32) -> Disk {
+    let project = if std.os.target_os() == 2 { windows_project_root(root) } else { !root.contains("/.") && !root.contains("/Library") }
+    Disk {
+        root: root.clone(), nodes: [Node { dir: true, role: if project { .Projects } else { .Plain } }], names: std.bytes.Bytes.new()
+        item_of: std.Map.new(), unplaced: Unplaced { folders: std.Map.new() }, shared_counted: std.Set.new(), kind_totals: [Tally {}; 27]
+        rules: read_rules(KNOWN), root_parents: above(root), now
+    }
+}
+
+/// The mount that is shown at this node.
+fn Disk.mount_at(d: Disk, node: u32) -> Option<u64> {
+    for i in 0..d.mounts.len() { if d.mounts[i].node == node { return .Some(i) } }
+    .None
+}
+
+pub fn Item.age_days(it: Item, now: u32) -> u64 { now.to_u64().saturating_sub(it.changed.to_u64()) / 86400 }
+
+/// Makes a node the top of something that can go.
+fn Disk.add_item(mut d: Disk, it: Item) {
+    d.nodes[it.node.to_u64()].role = .Reclaimable
+    d.item_of.insert(it.node, d.items.len().to_u32())
+    d.items.push(it)
+}
+
+/// A folder was removed. The caller measures what is reclaimable again.
+pub fn Disk.remove(mut d: Disk, node: u32) {
+    // Found first, because a removed item is not found any more.
+    if d.item_at(node) is .Some(ix) { d.items[ix].removed = true }
+    let size = d.bytes(node)
+    let at = node
+    loop {
+        d.nodes[at.to_u64()].bytes = d.nodes[at.to_u64()].bytes.saturating_sub(size)
+        if at == 0 { break }
+        at = d.parent(at)
+        continue()
+    }
+}
+
+/// The item whose folder is `node`, if the current view lists it.
+pub fn Disk.item_at(d: Disk, node: u32) -> Option<u64> {
+    let .Some(ix) = d.item_of.lookup(node) else { return .None }
+    let it = d.items[ix.to_u64()]
+    if it.removed || (it.kind == .Tree) != d.shows_worktrees || (d.shows_worktrees && !it.matched) { return .None }
+    .Some(ix.to_u64())
+}
+
+pub fn Disk.bytes(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].bytes }
+
+pub fn Disk.reclaimable(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].reclaimable }
+
+pub fn Disk.parent(d: Disk, node: u32) -> u32 { d.nodes[node.to_u64()].parent }
+
+pub fn Disk.is_dir(d: Disk, node: u32) -> bool { d.nodes[node.to_u64()].dir }

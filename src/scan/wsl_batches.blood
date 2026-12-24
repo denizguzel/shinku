@@ -1,0 +1,90 @@
+/// The form in which the scanner in a WSL distribution sends its batches.
+namespace shinku
+
+/// Every batch starts with this. One without folders ends the scan.
+priv const MAGIC: u32 = 0x4B4E_4853
+
+priv const FOLDER_SIZE: u64 = 68
+priv const CHILD_SIZE: u64 = 28
+priv const SHARED_SIZE: u64 = 20
+
+fn Batch.encode(b: Batch) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20 + b.folders.len() * FOLDER_SIZE + b.children.len() * CHILD_SIZE + b.shared.len() * SHARED_SIZE + b.names.len())
+    for n in [MAGIC, b.folders.len().to_u32(), b.children.len().to_u32(), b.shared.len().to_u32(), b.names.len().to_u32()] { out.push_u32_le(n) }
+    for f in b.folders {
+        out.push_u64_le(f.small_bytes)
+        let state: u32 = (if f.denied { 1 } else { 0 }) + (if f.skipped { 2 } else { 0 })
+        for n in [f.id, f.files, f.changed, f.markers, f.children.start, f.children.end, f.shared.start, f.shared.end, state] { out.push_u32_le(n) }
+        out.push_u64_le(f.identity.device)
+        out.push_u64_le(f.identity.ino)
+        out.push_u32_le(f.identity.seconds)
+        out.push_u32_le(f.identity.nanos)
+    }
+    for c in b.children {
+        out.push_u64_le(c.bytes)
+        for n in [c.id, c.name_at, c.name_len.to_u32(), if c.dir { 1u32 } else { 0 }, c.changed] { out.push_u32_le(n) }
+    }
+    for f in b.shared { out.push_u64_le(f.key); out.push_u64_le(f.bytes); out.push_u32_le(f.node) }
+    out.push_bytes(b.names.view_of())
+    move out
+}
+
+/// Gives the numbers of one distribution's scan a place among those of the Windows scan.
+struct Reader {
+    /// The node of each folder and file, by its number in the distribution. Zero when it has none yet.
+    ids: Vec<u32>
+    /// Keeps the inodes apart from the file numbers of Windows and of other distributions.
+    volume: u64
+}
+
+/// More than any disk holds. A larger number means that the stream is damaged.
+priv const MOST: u32 = 100_000_000
+
+priv fn Reader.id(mut r: Reader, s: Scan, there: u32) -> u32 fails { std.Malformed } {
+    if there >= MOST { fail std.Malformed { at: 0 } }
+    while r.ids.len() <= there.to_u64() { r.ids.push(0) }
+    if r.ids[there.to_u64()] == 0 { r.ids[there.to_u64()] = s.new_id() }
+    r.ids[there.to_u64()]
+}
+
+/// The length of the first batch in `raw`, once all of it is there.
+priv fn batch_size(raw: [u8]) -> Option<u64> fails { std.Malformed } {
+    if raw.len < 20 { return .None }
+    let (folders, children, shared, names) = (word(raw, 4), word(raw, 8), word(raw, 12), word(raw, 16))
+    if word(raw, 0) != MAGIC || folders > MOST || children > MOST || shared > MOST { fail std.Malformed { at: 0 } }
+    let size = 20 + folders.to_u64() * FOLDER_SIZE + children.to_u64() * CHILD_SIZE + shared.to_u64() * SHARED_SIZE + names.to_u64()
+    if raw.len < size { .None } else { .Some(size) }
+}
+
+priv fn word(raw: [u8], at: u64) -> u32 { std.bytes.load_u32_le(raw, at) }
+
+/// Decodes a complete batch. It comes from another system, so no range in it is trusted.
+fn Reader.decode(mut r: Reader, s: Scan, raw: [u8]) -> Batch fails { std.Malformed } {
+    let b = Batch.new()
+    let (folders, children, shared, names) = (word(raw, 4), word(raw, 8), word(raw, 12), word(raw, 16))
+    let at: u64 = 20
+    for _ in 0..folders {
+        let f = ListedFolder {
+            small_bytes: std.bytes.load_u64_le(raw, at), id: r.id(s, word(raw, at + 8))?, files: word(raw, at + 12), changed: word(raw, at + 16), markers: word(raw, at + 20)
+            children: Span { start: word(raw, at + 24), end: word(raw, at + 28) }, shared: Span { start: word(raw, at + 32), end: word(raw, at + 36) }
+            denied: (word(raw, at + 40) & 1) != 0, skipped: (word(raw, at + 40) & 2) != 0
+            // Only the distribution itself makes use of these, when it checks a folder again.
+            identity: FolderId { device: std.bytes.load_u64_le(raw, at + 44), ino: std.bytes.load_u64_le(raw, at + 52), seconds: word(raw, at + 60), nanos: word(raw, at + 64) }
+        }
+        if f.children.start > f.children.end || f.children.end > children || f.shared.start > f.shared.end || f.shared.end > shared { fail std.Malformed { at } }
+        b.folders.push(f)
+        at += FOLDER_SIZE
+    }
+    for _ in 0..children {
+        let c = ChildRecord { bytes: std.bytes.load_u64_le(raw, at), id: r.id(s, word(raw, at + 8))?, name_at: word(raw, at + 12), name_len: (word(raw, at + 16) & 0xFFFF).to_u16(), dir: word(raw, at + 20) != 0, changed: word(raw, at + 24) }
+        if c.name_at.to_u64() + c.name_len.to_u64() > names.to_u64() { fail std.Malformed { at } }
+        b.children.push(c)
+        at += CHILD_SIZE
+    }
+    for _ in 0..shared {
+        b.shared.push(SharedFile { key: std.bytes.load_u64_le(raw, at) | r.volume, bytes: std.bytes.load_u64_le(raw, at + 8), node: r.id(s, word(raw, at + 16))? })
+        at += SHARED_SIZE
+    }
+    b.names.push_bytes(raw[at..at + names.to_u64()])
+    move b
+}

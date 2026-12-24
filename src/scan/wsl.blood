@@ -1,0 +1,141 @@
+/// Looks inside the disks of WSL distributions, which are one large file each to Windows. Shinku.exe
+/// carries a small Linux build of its scanner. It runs that in the distribution, as the user and
+/// without installing anything, and reads the batches from its output.
+namespace shinku
+
+const WSL: str = "C:\\Windows\\System32\\wsl.exe"
+
+/// Windows shows the files of each distribution below this path.
+const WSL_ROOT: str = "//wsl.localhost/"
+
+/// The distribution of a path below WSL_ROOT, and the path in it.
+fn wsl_place(path: str) -> Option<(str, str)> {
+    if !path.starts_with(WSL_ROOT) { return .None }
+    let rest = path[WSL_ROOT.len()..path.len()].clone()
+    let end = std.text.find(rest, "/") ?? rest.len()
+    .Some((rest[0..end].clone(), if end == rest.len() { "/" } else { rest[end..rest.len()].clone() }))
+}
+
+/// A distribution, and the file that holds its disk, in lower case and with slashes.
+pub struct Distro { name: str, file: str, running: bool = false }
+
+/// A disk file that Shinku shows as the folder of what is in it.
+pub struct Mount {
+    node: u32
+    /// Where Windows finds the files of the distribution.
+    place: str
+    file: str
+    /// The space that the file takes.
+    bytes: u64 = 0
+}
+
+/// `wsl.exe` gives this script the scanner on its input. It removes its file before it starts the
+/// scanner, so that nothing stays behind.
+const START: str = "f=$$(mktemp) && cat > \"$$f\" && chmod 700 \"$$f\" && exec 3< \"$$f\" && rm \"$$f\" && exec /proc/self/fd/3 \"$$@\""
+
+/// Scans one distribution into the folder `node`, which stands for its disk file.
+fn Scan.read_wsl(s: Scan, node: u32, name: str, scanner: [u8]) needs { std.sys.Process } {
+    let cmd = std.sys.command(WSL)
+    for a in ["-d", name.clone(), "--cd", "/", "--exec", "sh", "-c", START, "shinku"] { std.sys.arg(mut cmd, a) }
+    let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let whole = try {
+        let child = std.sys.spawn_io(cmd, pipes)?
+        let whole = try { s.copy_batches(mut child, node, scanner)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        (move child).abort()
+        whole
+    } catch { std.sys.IoError { .. } => false }
+    if whole || s.stopped() { return }
+    let lost = Batch.new()
+    lost.folders.push(ListedFolder { id: node, denied: true })
+    s.send(mut lost)
+}
+
+/// True once the last batch has arrived.
+priv fn Scan.copy_batches(s: Scan, mut child: std.sys.IoChild, node: u32, scanner: [u8]) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    child.write_all(scanner)?
+    child.close_stdin()
+    let r = Reader { ids: [node], volume: (1u64 << 63) | (node.to_u64() << 48) }
+    let raw = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while !s.stopped() {
+        let more = try { child.read_stdout_within(mut raw, 200_000_000)? } catch {
+            std.sys.IoError { kind, path } => { if kind is .TimedOut { continue }; fail std.sys.IoError { kind, path } }
+        }
+        if more == 0 { return false }
+        while batch_size(raw.view_range(done, raw.len()))? is .Some(size) {
+            let b = r.decode(s, raw.view_range(done, done + size))?
+            done += size
+            if b.folders.is_empty() { return true }
+            s.send(mut b)
+        }
+        // Keep only the start of a batch that is still on its way.
+        let rest = std.bytes.Bytes.with_capacity(raw.len() - done)
+        rest.push_bytes(raw.view_range(done, raw.len()))
+        raw = move rest
+        done = 0
+    }
+    false
+}
+
+/// The distributions whose disk file is below `root`.
+fn wsl_distros(root: str) -> Vec<Distro> needs { std.sys.Process } {
+    if std.os.target_os() != 2 { return [] }
+    // In UTF-8, so that a path with other letters than the system's code page can be read.
+    let query = std.sys.Command.win_shell("C:\\Windows\\System32\\cmd.exe", "chcp 65001 >nul & reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss /s")
+    std.sys.timeout(mut query, 5_000_000_000)
+    let found = parse_distros(output(query) ?? "", root)
+    if found.is_empty() { return move found }
+    let list = std.sys.command(WSL)
+    for a in ["--list", "--running", "--quiet"] { std.sys.arg(mut list, a) }
+    std.sys.timeout(mut list, 5_000_000_000)
+    mark_running(mut found, output(list) ?? "")
+    move found
+}
+
+/// Reads the names that `wsl --list --running --quiet` prints, in UTF-16.
+fn mark_running(mut found: Vec<Distro>, text: str) {
+    let running = std.text.replace(text, "\0", "").split("\n")
+    for d in mut found { d.running = for line in running { if line.trim() == d.name { break true } } else { false } }
+}
+
+/// Reads the output of `reg query` for the key with one subkey per distribution.
+fn parse_distros(text: str, root: str) -> Vec<Distro> {
+    let out: Vec<Distro> = []
+    let top = std.text.ascii_lower_str(if root.ends_with("/") { root.clone() } else { "$root/" })
+    let (name, folder, file) = ("", "", "ext4.vhdx")
+    for line in "$text\nHKEY_".split("\n") {
+        if line.starts_with("HKEY_") {
+            let path = std.text.ascii_lower_str("${std.text.replace(folder, "\\", "/")}/$file")
+            if path.starts_with("//?/") { path = path[4..path.len()].clone() }
+            if name != "" && path.starts_with(top) { out.push(Distro { name: name.clone(), file: path }) }
+            name = ""
+            folder = ""
+            file = "ext4.vhdx"
+            continue
+        }
+        let parts = line.split("REG_SZ")
+        if parts.len() < 2 { continue }
+        let value = parts[1].trim()
+        match parts[0].trim() {
+            "DistributionName" => { name = value.clone() }
+            "BasePath" => { folder = value.clone() }
+            "VhdFileName" => { file = value.clone() }
+            _ => {}
+        }
+    }
+    move out
+}
+
+/// The Linux scanner that tools/build/resources.py puts into the exe as resource 1 of type RCDATA. Empty
+/// when this build has none.
+fn wsl_scanner() -> std.bytes.Bytes needs { Folder } {
+    if std.os.target_os() != 2 { return std.bytes.Bytes.new() }
+    let found = Folder.resource_find(0, 1, 10)
+    let size = if found == 0 { 0u64 } else { Folder.resource_size(0, found).to_u64() }
+    let out = std.bytes.Bytes.zeroed(size)
+    if size > 0 {
+        let into: [u8] = out.slice_mut(0, size)
+        Folder.resource_copy(mut into, Folder.resource_lock(Folder.resource_load(0, found)), size)
+    }
+    move out
+}
