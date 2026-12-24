@@ -2,7 +2,7 @@
 namespace shinku
 
 /// The version of this build. It is set only here: packages and release tags take it from this line.
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 priv const RELEASES: str = "https://github.com/denizguzel/shinku/releases"
 
