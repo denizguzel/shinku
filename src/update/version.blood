@@ -2,7 +2,7 @@
 namespace shinku
 
 /// The version of this build. It is set only here: packages and release tags take it from this line.
-pub const VERSION: str = "0.3.3"
+pub const VERSION: str = "0.3.4"
 
 priv const RELEASES: str = "https://github.com/handcut-sh/shinku/releases"
 
