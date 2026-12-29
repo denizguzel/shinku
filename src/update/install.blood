@@ -1,6 +1,11 @@
 /// Puts a new version in place of the old one.
 namespace shinku
 
+shareable extern service ShellIcon {
+    /// In src/update/icon.c: touches matching shortcuts and notifies Windows Explorer.
+    @target(os: "windows") fn refresh(@ptr path: [u16]) = "shinku_refresh_icon"
+}
+
 /// What an update replaces: the exe, the app bundle or the AppImage. Nothing when Shinku runs in
 /// another way, such as from the .deb, whose files belong to the package manager.
 fn update_target(program: str, appimage: str, appdir: str) -> Option<str> {
@@ -46,14 +51,17 @@ priv fn remove_any(path: str) needs { std.sys.Fs } {
 }
 
 /// Installs a release over `target`. Returns what went wrong, or nothing.
-fn install_update(version: str, files: str, target: str, wishes: std.sync.Channel<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+fn install_update(version: str, files: str, target: str, wishes: std.sync.Channel<str>) -> str needs { std.sys.Process, std.sys.Fs, ShellIcon } {
     // Next to the program, so that a rename can put the new version in place.
     let work = "$target.update"
     remove_any(work)
     try { std.sys.Fs.create_dir_mode(work, 448)? } catch { std.sys.IoError { .. } => return "Shinku cannot change its own folder" }
     let problem = fetch_and_swap(package_name(version), files, target, work, wishes)
     remove_any(work)
-    if problem == "" { register_version(target, version) }
+    if problem == "" {
+        register_version(target, version)
+        refresh_icon(target)
+    }
     problem
 }
 
@@ -76,6 +84,20 @@ priv fn register_version(target: str, version: str) needs { std.sys.Process, std
     if run_tool(reg, ["query", key.clone(), "/v", "DisplayVersion"]) != "" { return }
     let _ = run_tool(reg, ["add", key.clone(), "/v", "DisplayVersion", "/d", version.clone(), "/f"])
     let _ = run_tool(reg, ["add", key, "/v", "DisplayName", "/d", "Shinku $version", "/f"])
+}
+
+/// Tells the desktop to read the new icon from `target` instead of keeping the cached one.
+fn refresh_icon(target: str) needs { std.sys.Process, ShellIcon } {
+    if std.os.target_os() == 2 {
+        let wide = win_wide(target)
+        ShellIcon.refresh(wide.view_of())
+        let _ = run_tool("C:\\Windows\\System32\\ie4uinit.exe", ["-show"])
+        return
+    }
+    if std.os.target_os() == 1 {
+        let _ = run_tool("/usr/bin/touch", [target.clone()])
+        let _ = run_tool("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", target.clone()])
+    }
 }
 
 /// Starts the new version on the same folder.

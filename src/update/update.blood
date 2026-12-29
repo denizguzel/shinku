@@ -12,15 +12,17 @@ priv const TWELVE_HOURS: u64 = 43_200_000_000_000
 
 /// Looks for a newer release at the start and every twelve hours, and installs one over `target` when
 /// `wishes` brings its version. Ends when that channel closes.
-fn keep_current(target: Option<str>, wishes: std.sync.Channel<str>, results: std.sync.Channel<Done>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn keep_current(target: Option<str>, wishes: std.sync.Channel<str>, results: std.sync.Channel<Done>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ShellIcon } {
     if target is .Some(program) {
         // The old version can still be on its way out. Windows keeps its file until then.
         let old = "$program.update-old"
+        let had_old = std.sys.Fs.exists(old) ?? false
         for _ in 0..50u64 {
             remove_any(old)
             if !(std.sys.Fs.exists(old) ?? false) || wishes.is_closed() { break }
             std.sys.Clock.sleep(std.time.millis(200))
         }
+        if had_old { refresh_icon(program) }
     }
     let look = true
     loop {
@@ -42,7 +44,7 @@ fn keep_current(target: Option<str>, wishes: std.sync.Channel<str>, results: std
 
 /// `shinku ROOT --update VERSION [ADDRESS]` updates this copy without a window. Tests give it the
 /// address of a folder with a release's files.
-fn update_now(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn update_now(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, ShellIcon } {
     if args.len == 0 || version_numbers(args[0]) is .None { std.sys.Stdio.eprintln("usage: shinku ROOT --update VERSION [ADDRESS]"); return 2 }
     let .Some(target) = own_target() else { std.sys.Stdio.eprintln("shinku: get this version from ${release_page(args[0])}"); return 1 }
     let wishes: std.sync.Channel<str> = std.sync.Channel.unbounded()

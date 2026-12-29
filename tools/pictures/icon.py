@@ -20,6 +20,13 @@ SQRT3 = math.sqrt(3.0)
 COS30 = SQRT3 / 2.0
 CUT_LEFT = 45.214
 CUT_RIGHT = 49.214
+DROP_TOP = 5.0
+DROP_BOTTOM = 56.0
+DROP_HEIGHT = DROP_BOTTOM - DROP_TOP
+DROP_MID_Y = (DROP_TOP + DROP_BOTTOM) / 2.0
+# Windows/Linux unboxed app icons fill 96% of the canvas height so the bare drop
+# matches neighboring taskbar icons in optical weight.
+MARK_FILL = 0.96
 
 
 def rgb(value):
@@ -74,8 +81,13 @@ def raster(size, colour, fine=4):
 
 
 def mark(size):
-    scale = 64.0 / size
-    return raster(size, lambda x, y: sliced_drop(x * scale, y * scale), 4 if size <= 256 else 3)
+    scale = DROP_HEIGHT / (size * MARK_FILL)
+    half = size / 2.0
+    return raster(
+        size,
+        lambda x, y: sliced_drop(32.0 + (x - half) * scale, DROP_MID_Y + (y - half) * scale),
+        4 if size <= 256 else 3,
+    )
 
 
 def in_rounded(x, y, left, top, right, bottom, radius):

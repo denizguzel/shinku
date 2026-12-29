@@ -2,9 +2,9 @@ Package {
     name: "shinku"
     entry: "shinku.main"
     ffi: Ffi {
-        symbols: ["blood_mac_register_material", "getattrlistbulk", "statfs", "GetFileAttributesW", "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "GetCompressedFileSizeW", "GetLastError", "GetDiskFreeSpaceExW", "GetActiveWindow", "GetModuleHandleW", "GetSystemMetrics", "LoadImageW", "SendMessageW", "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "RtlMoveMemory", "shinku_title_install", "shinku_title_hit", "shinku_title_turn", "shinku_remove", "shinku_protected"]
+        symbols: ["blood_mac_register_material", "getattrlistbulk", "statfs", "GetFileAttributesW", "CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "GetCompressedFileSizeW", "GetLastError", "GetDiskFreeSpaceExW", "GetActiveWindow", "GetModuleHandleW", "GetSystemMetrics", "LoadImageW", "SendMessageW", "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "RtlMoveMemory", "shinku_title_install", "shinku_title_hit", "shinku_title_turn", "shinku_remove", "shinku_protected", "shinku_refresh_icon"]
         windows: Link {
-            c_sources: ["src/window/title.c", "src/system/remove.c", "src/system/protect.c", "src/system/recycle.c"]
+            c_sources: ["src/window/title.c", "src/system/remove.c", "src/system/protect.c", "src/system/recycle.c", "src/update/icon.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
         }
     }
